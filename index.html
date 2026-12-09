@@ -479,6 +479,10 @@
         const FORM_STORAGE_KEY = 'pastel_do_chuas_pedido_temp';
         const FORM_TTL_MS = 24 * 60 * 60 * 1000;
         const RATINGS_STORAGE_KEY = 'pastel_do_chuas_avaliacoes';
+        const PENDING_ORDER_STORAGE_KEY = 'pastel_do_chuas_pedido_pendente';
+        const ORDER_API_URL = '';
+        let pedidoEmEnvio = false;
+        let tentativaPedidoPendente = carregarTentativaPedido();
 
         let cart = {};
         let deliveryMethod = 'entrega';
@@ -488,6 +492,77 @@
         // Avaliações persistidas no navegador para não zerar ao atualizar a página
         let totalRatingSum = 0;
         let totalRatingCount = 0;
+
+        function carregarTentativaPedido() {
+            try {
+                const raw = localStorage.getItem(PENDING_ORDER_STORAGE_KEY);
+                if (!raw) return null;
+                const tentativa = JSON.parse(raw);
+                return tentativa
+                    && typeof tentativa.id === 'string'
+                    && tentativa.payload
+                    && tentativa.payload.id === tentativa.id
+                    && typeof tentativa.locked === 'boolean'
+                    ? tentativa
+                    : null;
+            } catch (e) {
+                console.error("Erro ao recuperar tentativa de pedido:", e);
+                return null;
+            }
+        }
+
+        function salvarTentativaPedido(tentativa) {
+            localStorage.setItem(PENDING_ORDER_STORAGE_KEY, JSON.stringify(tentativa));
+            tentativaPedidoPendente = tentativa;
+        }
+
+        function limparTentativaPedido() {
+            try {
+                localStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+            } catch (e) {
+                console.error("Erro ao limpar tentativa de pedido confirmada:", e);
+            }
+            tentativaPedidoPendente = null;
+        }
+
+        function restaurarFormularioTentativa(tentativa) {
+            const payload = tentativa?.payload;
+            if (!payload || !Array.isArray(payload.items)) return;
+
+            const valores = {
+                nome: payload.customerName,
+                celular: payload.phone,
+                endereco_rua: payload.address,
+                bairro: payload.neighborhood,
+                ref_ponto: payload.reference,
+                pagamento: payload.paymentMethod,
+                troco: payload.cashTendered,
+                bandeira: payload.cardBrand,
+                modalidade: payload.cardMode,
+                observacao: payload.observations
+            };
+            Object.entries(valores).forEach(([id, value]) => {
+                const campo = document.getElementById(id);
+                if (campo && value !== undefined) campo.value = value;
+            });
+            const semTroco = document.getElementById('sem-troco');
+            if (semTroco) semTroco.checked = payload.exactChange === true;
+            deliveryMethod = payload.deliveryType;
+            gpsUrl = payload.gpsUrl || '';
+            cart = Object.fromEntries(payload.items.map(item => [String(item.productId), Number(item.quantity)]));
+            setDeliveryMethod(deliveryMethod);
+            toggleTrocoAndPix();
+            toggleCartaoGroup();
+            updateCart();
+            salvarDadosFormulario();
+        }
+
+        function gerarIdPedido() {
+            if (!globalThis.crypto?.randomUUID) {
+                throw new Error("Este navegador não oferece identificadores seguros para pedidos.");
+            }
+            return `chuas-${globalThis.crypto.randomUUID()}`;
+        }
 
         // Horários padronizados das 19h30 às 22h30 em todos os dias (0 = Domingo ... 6 = Sábado)
         const horariosSemana = [
@@ -1356,12 +1431,15 @@
             }
         }
 
-        function enviarPedido() {
+        async function enviarPedido() {
+            if (pedidoEmEnvio) return;
+
             // 1. Verifica primeiro o horário de funcionamento antes de qualquer validação ou ação
             const { aberta, proximoTexto } = atualizarStatusLoja();
             const closedNotice = document.getElementById('closed-order-notice');
+            const tentativaIncerta = Boolean(tentativaPedidoPendente?.locked);
 
-            if (!aberta) {
+            if (!aberta && !tentativaIncerta) {
                 const msgFechado = `Estamos fechados no momento. Abrimos ${proximoTexto}.`;
                 if (closedNotice) {
                     closedNotice.innerText = msgFechado;
@@ -1375,6 +1453,7 @@
                 closedNotice.innerText = "";
             }
 
+            if (tentativaIncerta) restaurarFormularioTentativa(tentativaPedidoPendente);
             salvarDadosFormulario();
             limparDestaquesErro();
 
@@ -1391,14 +1470,11 @@
             }
 
             let subtotal = 0;
-            let itensTexto = '';
 
             cartKeys.forEach(id => {
                 const produto = produtos.find(p => p.id == id);
                 if (produto) {
-                    const valorItemTotal = produto.price * cart[id];
-                    subtotal += valorItemTotal;
-                    itensTexto += `- ${cart[id]}x ${produto.name} (R$ ${valorItemTotal.toFixed(2).replace('.', ',')})\n`;
+                    subtotal += produto.price * cart[id];
                 }
             });
 
@@ -1437,7 +1513,6 @@
 
             let finalDeliveryFee = 0;
             let bairroTxt = '';
-            let enderecoTxt = '';
             let pontoRefTxt = '';
 
             if (deliveryMethod === 'entrega') {
@@ -1455,7 +1530,6 @@
                     return;
                 }
                 
-                enderecoTxt = rua;
                 finalDeliveryFee = getDeliveryFeeByBairro(bairroTxt);
             }
 
@@ -1466,15 +1540,14 @@
 
             const valorTotalFinal = subtotal + finalDeliveryFee;
 
-            let pagamentoTexto = pagamento;
+            let cashTendered = '';
+            let exactChange = false;
             if (pagamento === 'Dinheiro') {
-                const semTroco = Boolean(semTrocoInput?.checked);
-                if (semTroco) {
-                    pagamentoTexto += " (Não precisa de troco)";
-                } else {
-                    const trocoVal = trocoInput.value.trim();
-                    const valorDinheiro = parseFloat(trocoVal);
-                    if (!trocoVal || isNaN(valorDinheiro) || valorDinheiro <= 0) {
+                exactChange = Boolean(semTrocoInput?.checked);
+                if (!exactChange) {
+                    cashTendered = trocoInput.value.trim();
+                    const valorDinheiro = parseFloat(cashTendered.replace(',', '.'));
+                    if (!cashTendered || isNaN(valorDinheiro) || valorDinheiro <= 0) {
                         marcarErroERolar(trocoInput, "Informe o valor para troco ou marque sem troco!");
                         return;
                     }
@@ -1482,57 +1555,184 @@
                         marcarErroERolar(trocoInput, "O valor para troco não pode ser menor que o total do pedido!");
                         return;
                     }
-                    const trocoCalculado = valorDinheiro - valorTotalFinal;
-                    pagamentoTexto += ` (Troco para R$ ${valorDinheiro.toFixed(2).replace('.', ',')}`;
-                    if (trocoCalculado > 0) {
-                        pagamentoTexto += ` | Levar troco de R$ ${trocoCalculado.toFixed(2).replace('.', ',')}`;
-                    }
-                    pagamentoTexto += `)`;
                 }
             } else if (pagamento === 'Cartão') {
-                const bandeira = bandeiraInput.value.trim();
-                const modalidade = modalidadeInput.value.trim();
-                if (!bandeira) {
+                if (!bandeiraInput.value.trim()) {
                     marcarErroERolar(bandeiraInput, "Selecione a bandeira do cartão!");
                     return;
                 }
-                if (!modalidade) {
+                if (!modalidadeInput.value.trim()) {
                     marcarErroERolar(modalidadeInput, "Selecione a modalidade do cartão!");
                     return;
                 }
-                pagamentoTexto += ` na maquininha - ${bandeira} (${modalidade})`;
             }
 
-            // Estrutura limpa e direta para leitura rápida na cozinha
-            let mensagem = `🔥 *PASTEL DO CHUAS*
+            if (!ORDER_API_URL) {
+                showToast("Integração pendente: configure a URL do endpoint após a implantação.", "fa-triangle-exclamation", "text-red-500");
+                return;
+            }
+
+            let endpoint;
+            try {
+                endpoint = new URL(ORDER_API_URL);
+                if (endpoint.protocol !== "https:") throw new Error("URL não segura.");
+            } catch (e) {
+                console.error("URL do endpoint de pedidos inválida:", e);
+                showToast("A URL segura do endpoint ainda não foi configurada.", "fa-triangle-exclamation", "text-red-500");
+                return;
+            }
+
+            let tentativa = tentativaPedidoPendente;
+            if (!tentativa || !tentativa.locked) {
+                let id;
+                try {
+                    id = tentativa?.id || gerarIdPedido();
+                } catch (e) {
+                    showToast(e.message, "fa-triangle-exclamation", "text-red-500");
+                    return;
+                }
+                tentativa = {
+                    id,
+                    locked: true,
+                    payload: {
+                        id,
+                        customerName: nome,
+                        phone: celular,
+                        deliveryType: deliveryMethod,
+                        address: deliveryMethod === 'entrega' ? ruaInput.value.trim() : '',
+                        neighborhood: deliveryMethod === 'entrega' ? bairroTxt : '',
+                        reference: deliveryMethod === 'entrega' ? pontoRefTxt : '',
+                        gpsUrl: deliveryMethod === 'entrega' ? gpsUrl : '',
+                        items: cartKeys.map(idItem => ({
+                            productId: Number(idItem),
+                            quantity: Number(cart[idItem])
+                        })),
+                        paymentMethod: pagamento,
+                        cashTendered,
+                        exactChange,
+                        cardBrand: bandeiraInput.value.trim(),
+                        cardMode: modalidadeInput.value.trim(),
+                        observations: observacao
+                    }
+                };
+                try {
+                    salvarTentativaPedido(tentativa);
+                } catch (e) {
+                    console.error("Não foi possível preservar o identificador do pedido:", e);
+                    showToast("Não foi possível salvar a tentativa com segurança. Verifique o armazenamento do navegador e tente novamente.", "fa-triangle-exclamation", "text-red-500");
+                    return;
+                }
+            } else {
+                showToast("Reenviando a tentativa anterior com o mesmo identificador.", "fa-rotate", "text-amber-500");
+            }
+
+            const botaoEnviar = document.getElementById('btn-finalizar');
+            pedidoEmEnvio = true;
+            if (botaoEnviar) {
+                botaoEnviar.disabled = true;
+                botaoEnviar.setAttribute('aria-busy', 'true');
+            }
+
+            let respostaConfirmada = false;
+            try {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 15000);
+                let resposta;
+                try {
+                    resposta = await fetch(endpoint.href, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(tentativa.payload),
+                        signal: controller.signal
+                    });
+                } finally {
+                    clearTimeout(timeout);
+                }
+
+                let resultado;
+                try {
+                    resultado = await resposta.json();
+                } catch (e) {
+                    throw new Error("O servidor respondeu sem uma confirmação válida. A tentativa foi preservada para reenvio.");
+                }
+
+                if (!resposta.ok) {
+                    if (resposta.status === 409) {
+                        limparTentativaPedido();
+                    } else if (resposta.status >= 400 && resposta.status < 500 && resposta.status !== 429) {
+                        tentativa.locked = false;
+                        salvarTentativaPedido(tentativa);
+                    }
+                    throw new Error(resultado.error || "O servidor não aceitou o pedido.");
+                }
+
+                if (resultado?.ok !== true || resultado.pedido?.id !== tentativa.id) {
+                    throw new Error("O servidor não confirmou a gravação do pedido. A tentativa foi preservada.");
+                }
+
+                respostaConfirmada = true;
+                limparTentativaPedido();
+                cart = {};
+                saveCartToStorage();
+                try {
+                    limparDadosSalvos();
+                } catch (e) {
+                    console.error("Pedido confirmado, mas não foi possível limpar os dados locais:", e);
+                }
+
+                const pedido = resultado.pedido;
+                const itensConfirmados = (pedido.itens || []).map(item =>
+                    `- ${item.quantidade}x ${item.nome} (R$ ${(item.preco * item.quantidade).toFixed(2).replace('.', ',')})`
+                ).join('\n');
+                let mensagem = `🔥 *PASTEL DO CHUAS*
 ------------------
-👤 *${nome}* - *${celular}*
-📍 *${deliveryMethod === 'entrega' ? 'Delivery' : 'Retirada'}* - *${bairroTxt || 'Retirada na Loja'}*`;
+👤 *${pedido.cliente}* - *${pedido.telefone}*
+📍 *${pedido.tipoEntrega === 'entrega' ? 'Delivery' : 'Retirada'}* - *${pedido.bairro || 'Retirada na Loja'}*`;
 
-            if (deliveryMethod === 'entrega') {
-                mensagem += `\n🏠 *${enderecoTxt}*`;
-                if (pontoRefTxt) mensagem += `\n💬 *Ref:* ${pontoRefTxt}`;
-                if (gpsUrl) mensagem += `\n🧭 *GPS:* ${gpsUrl}`;
-            }
+                if (pedido.tipoEntrega === 'entrega') {
+                    mensagem += `\n🏠 *${pedido.endereco}*`;
+                    if (pedido.referencia) mensagem += `\n💬 *Ref:* ${pedido.referencia}`;
+                    if (pedido.gpsUrl) mensagem += `\n🧭 *GPS:* ${pedido.gpsUrl}`;
+                }
 
-            mensagem += `
+                mensagem += `
 ------------------
 🛒 *PEDIDO:*
-${itensTexto}------------------
-💰 *Subtotal:* R$ ${subtotal.toFixed(2).replace('.', ',')}
-🛵 *Entrega:* R$ ${finalDeliveryFee.toFixed(2).replace('.', ',')}
-💵 *TOTAL:* R$ ${valorTotalFinal.toFixed(2).replace('.', ',')}
+${itensConfirmados}
 ------------------
-💳 *Pagamento:* ${pagamentoTexto}`;
+💰 *Subtotal:* R$ ${pedido.subtotal.toFixed(2).replace('.', ',')}
+🛵 *Entrega:* R$ ${pedido.taxaEntrega.toFixed(2).replace('.', ',')}
+💵 *TOTAL:* R$ ${pedido.total.toFixed(2).replace('.', ',')}
+------------------
+💳 *Pagamento:* ${pedido.formaPagamento}`;
 
-            if (observacao) {
-                mensagem += `\n📝 *Obs:* ${observacao}`;
+                if (pedido.troco > 0) {
+                    mensagem += `\n💵 *Levar troco para:* R$ ${pedido.troco.toFixed(2).replace('.', ',')}`;
+                }
+                if (pedido.observacoes) mensagem += `\n📝 *Obs:* ${pedido.observacoes}`;
+
+                const seuNumeroWhatsApp = "5574999658202";
+                const whatsappUrl = `https://api.whatsapp.com/send?phone=${seuNumeroWhatsApp}&text=${encodeURIComponent(mensagem)}`;
+                window.open(whatsappUrl, '_blank', 'noopener');
+                showToast("Pedido registrado com sucesso!", "fa-circle-check", "text-emerald-500");
+            } catch (e) {
+                console.error("Erro ao registrar pedido:", e);
+                showToast(
+                    respostaConfirmada
+                        ? "Pedido registrado; o WhatsApp é apenas um canal auxiliar."
+                        : (e.name === "AbortError"
+                            ? "O envio excedeu o tempo limite. O pedido pode ter sido salvo; tente novamente sem alterar os dados."
+                            : (e.message || "Falha na conexão. O carrinho foi preservado para nova tentativa com o mesmo identificador.")),
+                    "fa-triangle-exclamation",
+                    "text-red-500"
+                );
+            } finally {
+                pedidoEmEnvio = false;
+                if (botaoEnviar) {
+                    botaoEnviar.disabled = false;
+                    botaoEnviar.removeAttribute('aria-busy');
+                }
             }
-
-            const seuNumeroWhatsApp = "5574999658202"; 
-            const whatsappUrl = `https://api.whatsapp.com/send?phone=${seuNumeroWhatsApp}&text=${encodeURIComponent(mensagem)}`;
-            
-            window.open(whatsappUrl, '_blank');
         }
     </script>
 </body>

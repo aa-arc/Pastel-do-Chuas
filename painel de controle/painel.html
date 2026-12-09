@@ -358,8 +358,7 @@ import {
   query, orderByChild, limitToLast, endBefore, get
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-database.js";
 
-/* Modo demonstração reativado temporariamente: usa dados fictícios locais sem tocar no Realtime Database */
-const MODO_DEMO = true;
+const MODO_DEMO = false;
 
 const firebaseConfig = {
   apiKey: "AIzaSyAQbgT96kRZ6wnf0pZfARIfOtf7ifCBNNE",
@@ -1197,11 +1196,29 @@ atualizarUI_Som();
 atualizarRelogioBahia();
 setInterval(atualizarRelogioBahia, 15000);
 
-onAuthStateChanged(auth, (user) => {
-  if (user) {
-    abrirPainel(user.email, false);
-  } else if (!estado.demoAtivo) {
+let verificacaoAdminAtual = 0;
+onAuthStateChanged(auth, async (user) => {
+  const verificacao = ++verificacaoAdminAtual;
+  if (!user) {
     fecharPainel();
+    return;
+  }
+
+  fecharPainel();
+  try {
+    const permissao = await get(ref(db, `admins/${user.uid}`));
+    if (verificacao !== verificacaoAdminAtual) return;
+    if (permissao.val() !== true) {
+      $("#erro-login").textContent = "Este usuário não está autorizado a acessar o painel.";
+      await signOut(auth);
+      return;
+    }
+    abrirPainel(user.email, false);
+  } catch (error) {
+    if (verificacao !== verificacaoAdminAtual) return;
+    $("#erro-login").textContent = "Não foi possível verificar a autorização administrativa. Tente novamente.";
+    console.error("Erro ao verificar autorização do operador:", error);
+    await signOut(auth);
   }
 });
 </script>
