@@ -1,0 +1,57 @@
+name: Publish integration preview
+
+on:
+  push:
+    branches:
+      - aa-arc-firebase-order-integration
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out commercial site
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: commercial
+
+      - name: Check out integration branch
+        uses: actions/checkout@v4
+        with:
+          ref: aa-arc-firebase-order-integration
+          path: integration
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Build commercial site
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./commercial
+          destination: ./_site
+
+      - name: Add isolated integration preview
+        run: |
+          mkdir -p _site/preview
+          rsync -a --exclude=.git --exclude=.github integration/ _site/preview/
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
