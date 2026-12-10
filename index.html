@@ -480,8 +480,12 @@
         const FORM_TTL_MS = 24 * 60 * 60 * 1000;
         const RATINGS_STORAGE_KEY = 'pastel_do_chuas_avaliacoes';
         const PENDING_ORDER_STORAGE_KEY = 'pastel_do_chuas_pedido_pendente';
-        const HOMOLOGACAO = ['pastel-do-chuas.pages.dev', 'localhost', '127.0.0.1'].includes(location.hostname);
-        const ORDER_API_URL = HOMOLOGACAO ? null : 'https://chuas-order-api.aline0arcanjo10.workers.dev/order';
+        const HOMOLOGACAO = location.hostname === 'pastel-do-chuas.pages.dev'
+            || location.hostname.endsWith('.pastel-do-chuas.pages.dev')
+            || ['localhost', '127.0.0.1'].includes(location.hostname);
+        const ORDER_API_URL = HOMOLOGACAO
+            ? 'https://chuas-order-api-test.aline0arcanjo10.workers.dev/order'
+            : 'https://chuas-order-api.aline0arcanjo10.workers.dev/order';
         let pedidoEmEnvio = false;
         let tentativaPedidoPendente = carregarTentativaPedido();
 
@@ -1569,7 +1573,7 @@
             }
 
             if (!ORDER_API_URL) {
-                showToast("Envio desativado na homologação até existir uma API isolada para pedidos_teste.", "fa-triangle-exclamation", "text-red-500");
+                showToast("A API de pedidos ainda não está configurada.", "fa-triangle-exclamation", "text-red-500");
                 return;
             }
 

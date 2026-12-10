@@ -54,7 +54,10 @@ function request(body, origin = "https://pastel.example") {
   });
 }
 
-function firebaseMock(records = new Map(), failWrite = false) {
+function firebaseMock(records = new Map(), failWrite = false, expectedTarget = {
+  collection: "pedidos",
+  writerUid: "order-api"
+}) {
   const calls = [];
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(input);
@@ -62,22 +65,27 @@ function firebaseMock(records = new Map(), failWrite = false) {
     if (url.hostname === "identitytoolkit.googleapis.com") {
       const customToken = JSON.parse(init.body).token;
       const claims = JSON.parse(Buffer.from(customToken.split(".")[1], "base64url").toString("utf8"));
-      assert.equal(claims.uid, "order-api");
+      assert.equal(claims.uid, expectedTarget.writerUid);
       assert.equal(claims.claims.orderWriter, true);
+      assert.equal(claims.claims.orderCollection, expectedTarget.collection);
       assert.match(claims.claims.orderId, /^order-test-/);
       return Response.json({ idToken: "unit-test-id-token" });
     }
+    const pathSegments = url.pathname.split("/").filter(Boolean);
+    const collection = pathSegments.at(-2);
+    assert.equal(collection, expectedTarget.collection);
     const id = decodeURIComponent(url.pathname.split("/").pop().replace(/\.json$/, ""));
+    const recordKey = `${collection}/${id}`;
     assert.equal(url.searchParams.get("auth"), "unit-test-id-token");
     if (init.method === "PUT") {
       if (failWrite) throw new Error("network unavailable");
-      if (records.has(id)) return new Response(null, { status: 412 });
+      if (records.has(recordKey)) return new Response(null, { status: 412 });
       assert.equal(init.headers["If-Match"], "null_etag");
       assert.equal(url.searchParams.get("auth"), "unit-test-id-token");
-      records.set(id, JSON.parse(init.body));
-      return Response.json(records.get(id));
+      records.set(recordKey, JSON.parse(init.body));
+      return Response.json(records.get(recordKey));
     }
-    if (init.method === "GET") return Response.json(records.get(id) ?? null);
+    if (init.method === "GET") return Response.json(records.get(recordKey) ?? null);
     throw new Error("Unexpected Firebase method.");
   };
   return { fetchImpl, records, calls };
@@ -118,6 +126,10 @@ test("rejeita preço/subtotal enviado pelo cliente", () => {
   );
   assert.throws(
     () => validateOrderPayload(draft({ status: "concluido", pagamentoRecebido: true, impresso: true })),
+    /campos não permitidos/i
+  );
+  assert.throws(
+    () => validateOrderPayload(draft({ collection: "pedidos_teste" })),
     /campos não permitidos/i
   );
 });
@@ -306,6 +318,50 @@ test("valida horário Bahia, inclusive os limites da janela comercial", () => {
   assert.equal(isStoreOpenAt(new Date("2026-12-10T01:29:00.000Z")), true);
 });
 
+test("Worker de teste grava somente em pedidos_teste e aceita pedidos fora do horário", async () => {
+  const testEnv = {
+    ...env,
+    ALLOWED_ORIGINS: "https://pastel-do-chuas.pages.dev",
+    ORDER_ENV: "test",
+    ALLOW_OUTSIDE_BUSINESS_HOURS: "true"
+  };
+  const db = firebaseMock(new Map(), false, {
+    collection: "pedidos_teste",
+    writerUid: "order-api-test"
+  });
+  const closedClock = () => new Date("2026-12-10T02:00:00.000Z");
+  const response = await handleOrderRequest(
+    request(draft(), "https://pastel-do-chuas.pages.dev"),
+    testEnv,
+    db.fetchImpl,
+    closedClock
+  );
+  const result = await response.json();
+
+  assert.equal(response.status, 201);
+  assert.equal(result.pedido.id, "order-test-0001");
+  assert.equal(db.records.size, 1);
+  assert.ok(db.records.has("pedidos_teste/order-test-0001"));
+  assert.ok(db.calls.filter(({ url }) => url.hostname !== "identitytoolkit.googleapis.com")
+    .every(({ url }) => url.pathname.startsWith("/pedidos_teste/")));
+});
+
+test("produção mantém horário comercial e rejeita a flag de horário estendido", async () => {
+  const db = firebaseMock();
+  const closedClock = () => new Date("2026-12-10T02:00:00.000Z");
+  const closedResponse = await handleOrderRequest(request(draft()), env, db.fetchImpl, closedClock);
+  const invalidConfigResponse = await handleOrderRequest(
+    request(draft()),
+    { ...env, ALLOW_OUTSIDE_BUSINESS_HOURS: "true" },
+    db.fetchImpl,
+    closedClock
+  );
+
+  assert.equal(closedResponse.status, 422);
+  assert.equal(invalidConfigResponse.status, 503);
+  assert.equal(db.records.size, 0);
+});
+
 test("regras reservam admin para entrada do próprio UID e escopam token de gravação", async () => {
   const document = JSON.parse(await readFile(new URL("../database.rules.json", import.meta.url), "utf8"));
   const rules = document.rules;
@@ -319,6 +375,10 @@ test("regras reservam admin para entrada do próprio UID e escopam token de grav
   assert.deepEqual(rules.pedidos[".indexOn"], ["criadoEm", "status", "impressaoControle/state", "impressaoEstado"]);
   assert.match(rules.pedidos.$pedidoId[".read"], /auth.token.orderId === \$pedidoId/);
   assert.match(rules.pedidos.$pedidoId[".write"], /!data.exists\(\) && newData.exists\(\)/);
+  assert.deepEqual(rules.pedidos_teste[".indexOn"], ["criadoEm", "status", "impressaoControle/state", "impressaoEstado"]);
+  assert.match(rules.pedidos_teste.$pedidoId[".read"], /auth.uid === 'order-api-test'/);
+  assert.match(rules.pedidos_teste.$pedidoId[".read"], /auth.token.orderCollection === 'pedidos_teste'/);
+  assert.match(rules.pedidos_teste.$pedidoId[".write"], /!data.exists\(\) && newData.exists\(\)/);
   assert.match(panel, /const MODO_DEMO = false;/);
   assert.match(panel, /get\(ref\(db, `admins\/\$\{user\.uid\}`\)\)/);
   assert.ok(panel.indexOf("permissao.val() !== true") < panel.indexOf("abrirPainel(user.email, false)"));

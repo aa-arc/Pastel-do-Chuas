@@ -274,7 +274,26 @@ function decodePem(pem) {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
-async function createOrderWriterToken(serviceAccount, orderId, fetchImpl) {
+function orderTargetForEnvironment(env) {
+  const environment = env.ORDER_ENV || "production";
+  if (environment === "test") {
+    return {
+      collection: "pedidos_teste",
+      writerUid: "order-api-test",
+      allowOutsideBusinessHours: env.ALLOW_OUTSIDE_BUSINESS_HOURS === "true"
+    };
+  }
+  if (environment !== "production" || env.ALLOW_OUTSIDE_BUSINESS_HOURS === "true") {
+    throw new Error("Configuração de ambiente do Worker inválida.");
+  }
+  return {
+    collection: "pedidos",
+    writerUid: "order-api",
+    allowOutsideBusinessHours: false
+  };
+}
+
+async function createOrderWriterToken(serviceAccount, orderId, target, fetchImpl) {
   const now = Math.floor(Date.now() / 1000);
   const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claims = base64Url(JSON.stringify({
@@ -283,8 +302,12 @@ async function createOrderWriterToken(serviceAccount, orderId, fetchImpl) {
     aud: CUSTOM_AUTH_AUDIENCE,
     iat: now,
     exp: now + 3600,
-    uid: "order-api",
-    claims: { orderWriter: true, orderId }
+    uid: target.writerUid,
+    claims: {
+      orderWriter: true,
+      orderCollection: target.collection,
+      orderId
+    }
   }));
   const unsignedToken = `${header}.${claims}`;
   const key = await crypto.subtle.importKey(
@@ -371,8 +394,8 @@ function buildPanelOrder(order, hash, now = Date.now()) {
   };
 }
 
-async function databaseRequest(id, method, idToken, body, fetchImpl) {
-  const url = new URL(`${DATABASE_URL}/pedidos/${encodeURIComponent(id)}.json`);
+async function databaseRequest(collection, id, method, idToken, body, fetchImpl) {
+  const url = new URL(`${DATABASE_URL}/${collection}/${encodeURIComponent(id)}.json`);
   url.searchParams.set("auth", idToken);
   const headers = {};
   if (method === "PUT") {
@@ -391,19 +414,19 @@ function confirmedDuplicate(existing, hash) {
   throw fail("Esse identificador já está associado a outro pedido. Recarregue o cardápio para iniciar outro pedido.", 409);
 }
 
-async function saveIdempotently(order, hash, idToken, fetchImpl, now) {
-  const existingResponse = await databaseRequest(order.id, "GET", idToken, undefined, fetchImpl);
+async function saveIdempotently(order, hash, idToken, target, fetchImpl, now) {
+  const existingResponse = await databaseRequest(target.collection, order.id, "GET", idToken, undefined, fetchImpl);
   if (!existingResponse.ok) throw new Error("Não foi possível verificar a tentativa anterior no Firebase.");
   const existing = await existingResponse.json();
   if (existing) return confirmedDuplicate(existing, hash);
-  if (!isStoreOpenAt(now)) {
+  if (!target.allowOutsideBusinessHours && !isStoreOpenAt(now)) {
     throw fail("A loja está fechada. Os pedidos são aceitos das 19h30 às 22h30 (horário da Bahia).", 422);
   }
 
   const panelOrder = buildPanelOrder(order, hash, now.getTime());
-  const writeResponse = await databaseRequest(order.id, "PUT", idToken, panelOrder, fetchImpl);
+  const writeResponse = await databaseRequest(target.collection, order.id, "PUT", idToken, panelOrder, fetchImpl);
   if (writeResponse.status === 412) {
-    const retryRead = await databaseRequest(order.id, "GET", idToken, undefined, fetchImpl);
+    const retryRead = await databaseRequest(target.collection, order.id, "GET", idToken, undefined, fetchImpl);
     if (!retryRead.ok) throw new Error("Não foi possível verificar a tentativa simultânea no Firebase.");
     return confirmedDuplicate(await retryRead.json(), hash);
   }
@@ -421,6 +444,7 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
   }
 
   try {
+    const target = orderTargetForEnvironment(env);
     if (!env.ORDER_IP_LIMITER?.limit || !env.ORDER_PHONE_LIMITER?.limit) {
       throw new Error("Os limitadores de requisições não foram configurados.");
     }
@@ -450,8 +474,8 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
       throw new Error("A credencial do serviço Firebase está ausente ou pertence a outro projeto.");
     }
     const hash = await requestHash(order);
-    const idToken = await createOrderWriterToken(serviceAccount, order.id, fetchImpl);
-    const saved = await saveIdempotently(order, hash, idToken, fetchImpl, clock());
+    const idToken = await createOrderWriterToken(serviceAccount, order.id, target, fetchImpl);
+    const saved = await saveIdempotently(order, hash, idToken, target, fetchImpl, clock());
     return response(saved.duplicate ? 200 : 201, {
       ok: true,
       duplicate: saved.duplicate,

@@ -1,0 +1,25 @@
+name = "chuas-order-api-test"
+main = "worker.mjs"
+compatibility_date = "2026-12-09"
+workers_dev = true
+
+[vars]
+ORDER_ENV = "test"
+ALLOW_OUTSIDE_BUSINESS_HOURS = "true"
+ALLOWED_ORIGINS = "https://pastel-do-chuas.pages.dev,http://localhost:8000"
+
+[[ratelimits]]
+name = "ORDER_IP_LIMITER"
+namespace_id = "74003"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+[[ratelimits]]
+name = "ORDER_PHONE_LIMITER"
+namespace_id = "74004"
+
+  [ratelimits.simple]
+  limit = 5
+  period = 60

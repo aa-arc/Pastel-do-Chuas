@@ -34,6 +34,7 @@ const claim = (current, deviceId, options = {}) => claimPrintState(current, {
 
 test("homologation panel uses pedidos_teste while the commercial host stays on pedidos", () => {
   assert.equal(ordersPathForHostname("pastel-do-chuas.pages.dev"), "pedidos_teste");
+  assert.equal(ordersPathForHostname("77ae8090.pastel-do-chuas.pages.dev"), "pedidos_teste");
   assert.equal(ordersPathForHostname("localhost"), "pedidos_teste");
   assert.equal(ordersPathForHostname("127.0.0.1"), "pedidos_teste");
   assert.equal(ordersPathForHostname("aa-arc.github.io"), "pedidos");
