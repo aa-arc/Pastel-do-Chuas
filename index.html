@@ -489,6 +489,13 @@
         let pedidoEmEnvio = false;
         let tentativaPedidoPendente = carregarTentativaPedido();
 
+        if (HOMOLOGACAO) {
+            document.getElementById('whatsapp-support-btn')?.addEventListener('click', event => {
+                event.preventDefault();
+                showToast("WhatsApp desativado durante a homologação.", "fa-triangle-exclamation", "text-amber-500");
+            });
+        }
+
         let cart = {};
         let deliveryMethod = 'entrega';
         const minOrderAmount = 10.00;
@@ -1444,7 +1451,7 @@
             const closedNotice = document.getElementById('closed-order-notice');
             const tentativaIncerta = Boolean(tentativaPedidoPendente?.locked);
 
-            if (!aberta && !tentativaIncerta) {
+            if (!HOMOLOGACAO && !aberta && !tentativaIncerta) {
                 const msgFechado = `Estamos fechados no momento. Abrimos ${proximoTexto}.`;
                 if (closedNotice) {
                     closedNotice.innerText = msgFechado;
@@ -1462,7 +1469,7 @@
             salvarDadosFormulario();
             limparDestaquesErro();
 
-            // 2. Validações quando a pastelaria está aberta
+            // 2. Valida os dados antes do envio à API
             const cartKeys = Object.keys(cart).filter(id => {
                 const p = produtos.find(prod => prod.id == id);
                 return p && typeof p.price === 'number' && !isNaN(p.price) && cart[id] > 0;
@@ -1716,9 +1723,11 @@ ${itensConfirmados}
                 }
                 if (pedido.observacoes) mensagem += `\n📝 *Obs:* ${pedido.observacoes}`;
 
-                const seuNumeroWhatsApp = "5574999658202";
-                const whatsappUrl = `https://api.whatsapp.com/send?phone=${seuNumeroWhatsApp}&text=${encodeURIComponent(mensagem)}`;
-                window.open(whatsappUrl, '_blank', 'noopener');
+                if (!HOMOLOGACAO) {
+                    const seuNumeroWhatsApp = "5574999658202";
+                    const whatsappUrl = `https://api.whatsapp.com/send?phone=${seuNumeroWhatsApp}&text=${encodeURIComponent(mensagem)}`;
+                    window.open(whatsappUrl, '_blank', 'noopener');
+                }
                 showToast("Pedido registrado com sucesso!", "fa-circle-check", "text-emerald-500");
             } catch (e) {
                 console.error("Erro ao registrar pedido:", e);
