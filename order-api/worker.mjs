@@ -114,7 +114,11 @@ async function readLimitedBody(request) {
     body.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(body);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch {
+    throw fail("O corpo da requisição deve estar codificado em UTF-8.");
+  }
 }
 
 function money(cents) {

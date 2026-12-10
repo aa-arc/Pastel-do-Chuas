@@ -356,14 +356,15 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/13.1.0/firebas
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import {
   getDatabase, ref, onValue, update, serverTimestamp, runTransaction,
-  query, orderByChild, limitToLast, endBefore, startAfter, startAt, endAt, equalTo, get
+  query, orderByChild, limitToFirst, limitToLast, endBefore, startAfter, startAt, endAt, equalTo, get
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-database.js";
 import {
   PRINT_STATE, buildTomateEscPosReceipt, claimPrintState, cleanPanelCaches, compareOrdersNewestFirst,
   effectivePrintState, financialSummary, finishPrintState, historyCursorFromPage,
   markOrderPaymentReceived, markStalePrintIndeterminate,
   mergeOrdersById, normalizeOrderStatus, orderIsWithinPeriod, paymentIsReceived,
-  pendingOrdersOutsidePeriod, periodBounds, shouldQueueAutomaticPrint, timestampForOrder
+  ordersPathForHostname, pendingOrdersOutsidePeriod, periodBounds,
+  shouldQueueAutomaticPrint, timestampForOrder
 } from "./painel-logic.mjs";
 
 const MODO_DEMO = false;
@@ -393,6 +394,8 @@ const DEVICE_ID = (() => {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
+const PEDIDOS_PATH = ordersPathForHostname(location.hostname);
+const pedidosRef = (path = "") => ref(db, path ? `${PEDIDOS_PATH}/${path}` : PEDIDOS_PATH);
 
 const PERFIS = {
   generico: { nome: "Genérico / ESC-POS", fonte: 12, margem: 3 },
@@ -708,12 +711,12 @@ async function gravarEstadoLegadoImpressao(id, control) {
     impresso: wasPrinted || control.state === PRINT_STATE.confirmed
   };
   if (control.state === PRINT_STATE.confirmed) patch.impressoEm = control.updatedAt || Date.now();
-  await update(ref(db, `pedidos/${id}`), patch);
+  await update(pedidosRef(id), patch);
 }
 
 async function marcarImpressaoIndeterminadaSeExpirada(id) {
   const result = await runTransaction(
-    ref(db, `pedidos/${id}/impressaoControle`),
+    pedidosRef(`${id}/impressaoControle`),
     (current) => markStalePrintIndeterminate(current, Date.now(), IMPRESSAO_TIMEOUT_MS),
     { applyLocally: false }
   );
@@ -737,7 +740,7 @@ async function migrarImpressaoLegadaIncerta(id) {
   const actorUid = auth.currentUser?.uid || "";
   const legacyAttemptId = `legacy-${id}-${pedido.impressaoAtualizadaEm || now}`;
   const result = await runTransaction(
-    ref(db, `pedidos/${id}/impressaoControle`),
+    pedidosRef(`${id}/impressaoControle`),
     (current) => current ? undefined : {
       state: PRINT_STATE.indeterminate,
       activeAttemptId: null,
@@ -773,7 +776,7 @@ async function adquirirImpressao(id, manual) {
   if (!pedido || !user) throw new Error("Pedido ou sessão administrativa indisponível.");
   const attemptId = novoIdTentativaImpressao();
   const result = await runTransaction(
-    ref(db, `pedidos/${id}/impressaoControle`),
+    pedidosRef(`${id}/impressaoControle`),
     (current) => {
       const state = current ?? {
         state: effectivePrintState(pedido),
@@ -802,7 +805,7 @@ async function adquirirImpressao(id, manual) {
 async function concluirTentativaImpressao(id, attemptId, result) {
   const user = auth.currentUser;
   const transaction = await runTransaction(
-    ref(db, `pedidos/${id}/impressaoControle`),
+    pedidosRef(`${id}/impressaoControle`),
     (current) => finishPrintState(current, attemptId, result.estado, result.detalhe, {
       actorUid: user?.uid,
       deviceId: DEVICE_ID,
@@ -959,7 +962,7 @@ function enfileirarAutomatico(id) {
       if (!p.impressaoControle) {
         const initialState = effectivePrintState(p);
         const result = await runTransaction(
-          ref(db, `pedidos/${id}/impressaoControle`),
+          pedidosRef(`${id}/impressaoControle`),
           (current) => current ? undefined : {
             state: initialState,
             activeAttemptId: null,
@@ -1184,7 +1187,7 @@ async function carregarMaisAntigos() {
   render();
   try {
     const qAntigos = query(
-      ref(db, "pedidos"),
+      pedidosRef(),
       orderByChild("criadoEm"),
       endBefore(cursor.value, cursor.key),
       limitToLast(TAMANHO_PAGINA)
@@ -1234,7 +1237,7 @@ function queryFinanceira(bounds, cursor = null, semData = false) {
     if (bounds.end !== null) constraints.push(endAt(bounds.end - 1));
   }
   if (!semData) constraints.push(limitToFirst(TAMANHO_PAGINA));
-  return query(ref(db, "pedidos"), ...constraints);
+  return query(pedidosRef(), ...constraints);
 }
 
 function assinarPaginaFinanceira(pageKey, pageQuery, bounds) {
@@ -1327,7 +1330,7 @@ async function reconciliarOperacionaisPendentes() {
   if (estado.demoAtivo || !estado.conectado) return;
   try {
     const statusQueries = ["pendente", "novo"].map((status) =>
-      get(query(ref(db, "pedidos"), orderByChild("status"), equalTo(status)))
+      get(query(pedidosRef(), orderByChild("status"), equalTo(status)))
     );
     const snapshots = await Promise.all(statusQueries);
     if (!estado.conectado) return;
@@ -1385,7 +1388,7 @@ function iniciarEscutaTempoReal() {
     }
   }));
 
-  const qRecentes = query(ref(db, "pedidos"), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
+  const qRecentes = query(pedidosRef(), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
   cancelarEscutas.push(onValue(qRecentes, (snap) => {
     const itens = transformarSnapshot(snap);
     if (itens.length) {
@@ -1405,14 +1408,14 @@ function iniciarEscutaTempoReal() {
   }, (e) => aviso("Erro na escuta de pedidos: " + e.message)));
 
   for (const status of ["pendente", "novo"]) {
-    const qPendentes = query(ref(db, "pedidos"), orderByChild("status"), equalTo(status));
+    const qPendentes = query(pedidosRef(), orderByChild("status"), equalTo(status));
     cancelarEscutas.push(onValue(qPendentes, (snap) => {
       reconciliarPedidos(transformarSnapshot(snap), false);
     }, (error) => aviso("Erro ao recuperar pedidos pendentes: " + error.message)));
   }
 
   const qImpressaoEmAndamento = query(
-    ref(db, "pedidos"),
+    pedidosRef(),
     orderByChild("impressaoControle/state"),
     equalTo(PRINT_STATE.processing)
   );
@@ -1420,7 +1423,7 @@ function iniciarEscutaTempoReal() {
     void recuperarImpressaoInterrompida(snap);
   }, (error) => aviso("Erro ao reconciliar estados de impressão: " + error.message)));
 
-  const qImpressaoLegadaEmAndamento = query(ref(db, "pedidos"), orderByChild("impressaoEstado"), equalTo("enviando"));
+  const qImpressaoLegadaEmAndamento = query(pedidosRef(), orderByChild("impressaoEstado"), equalTo("enviando"));
   cancelarEscutas.push(onValue(qImpressaoLegadaEmAndamento, (snap) => {
     const records = transformarSnapshot(snap);
     reconciliarPedidos(records, false);
@@ -1584,7 +1587,7 @@ $("#lista").addEventListener("click", async (e) => {
   if (acao === "confirmar") {
     if (estado.demoAtivo) { p.status = "confirmado"; p.confirmadoEm = Date.now(); render(); return; }
     try {
-      await update(ref(db, `pedidos/${id}`), {
+      await update(pedidosRef(id), {
         status: "confirmado",
         confirmadoEm: serverTimestamp(),
         statusAtualizadoEm: Date.now(),
@@ -1596,7 +1599,7 @@ $("#lista").addEventListener("click", async (e) => {
   } else if (acao === "concluir") {
     if (estado.demoAtivo) { p.status = "concluido"; p.concluidoEm = Date.now(); render(); return; }
     try {
-      await update(ref(db, `pedidos/${id}`), {
+      await update(pedidosRef(id), {
         status: "concluido",
         concluidoEm: serverTimestamp(),
         statusAtualizadoEm: Date.now(),
@@ -1614,7 +1617,7 @@ $("#lista").addEventListener("click", async (e) => {
     }
     const paidAt = Date.now();
     try {
-      const result = await runTransaction(ref(db, `pedidos/${id}`), (current) => {
+      const result = await runTransaction(pedidosRef(id), (current) => {
         return markOrderPaymentReceived(current, actorUid, paidAt);
       }, { applyLocally: false });
       if (!result.committed) aviso("O pagamento já foi confirmado ou o pedido não existe.");

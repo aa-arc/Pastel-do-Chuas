@@ -99,6 +99,8 @@ test("recalcula preço, taxa e total no servidor e cria schema do painel", async
   assert.equal(result.pedido.status, "pendente");
   assert.equal(result.pedido.pagamentoRecebido, false);
   assert.equal(result.pedido.impresso, false);
+  assert.equal(result.pedido.cliente, "João da Silva");
+  assert.equal(result.pedido.referencia, "Perto da praça");
   assert.equal(typeof result.pedido.criadoEm, "number");
   assert.match(result.pedido.data, /^\d{2}\/\d{2}\/\d{4}$/);
   assert.match(result.pedido.horario, /^\d{2}:\d{2}$/);
@@ -243,7 +245,7 @@ test("bloqueia origens não autorizadas antes de consultar o Firebase", async ()
   assert.equal(db.calls.length, 0);
 });
 
-test("rejeita JSON inválido e corpo excessivo antes da autenticação Firebase", async () => {
+test("rejeita UTF-8 inválido, JSON inválido e corpo excessivo antes da autenticação Firebase", async () => {
   const db = firebaseMock();
   const malformed = new Request("https://orders.example/order", {
     method: "POST",
@@ -254,7 +256,17 @@ test("rejeita JSON inválido e corpo excessivo antes da autenticação Firebase"
     },
     body: "{"
   });
+  const invalidUtf8 = new Request("https://orders.example/order", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "https://pastel.example",
+      "CF-Connecting-IP": "203.0.113.10"
+    },
+    body: new Uint8Array([0x7b, 0x22, 0x6e, 0x22, 0x3a, 0x22, 0xc3, 0x28, 0x22, 0x7d])
+  });
   const invalidResponse = await handleOrderRequest(malformed, env, db.fetchImpl, openClock);
+  const invalidUtf8Response = await handleOrderRequest(invalidUtf8, env, db.fetchImpl, openClock);
   const oversizedResponse = await handleOrderRequest(
     request(draft({ observations: "x".repeat(20000) })),
     env,
@@ -262,6 +274,8 @@ test("rejeita JSON inválido e corpo excessivo antes da autenticação Firebase"
     openClock
   );
   assert.equal(invalidResponse.status, 400);
+  assert.equal(invalidUtf8Response.status, 400);
+  assert.match((await invalidUtf8Response.json()).error, /UTF-8/);
   assert.equal(oversizedResponse.status, 400);
   assert.equal(db.calls.length, 0);
 });

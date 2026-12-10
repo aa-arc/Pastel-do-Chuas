@@ -11,6 +11,12 @@ const CP860_HIGH = "\u00c7\u00fc\u00e9\u00e2\u00e3\u00e0\u00c1\u00e7\u00ea\u00ca
 
 const VALID_PRINT_STATES = new Set(Object.values(PRINT_STATE));
 
+export function ordersPathForHostname(hostname) {
+  return ["pastel-do-chuas.pages.dev", "localhost", "127.0.0.1"].includes(hostname)
+    ? "pedidos_teste"
+    : "pedidos";
+}
+
 export function encodeEscPosCp860(value) {
   const bytes = [];
   for (const character of String(value).normalize("NFC")) {

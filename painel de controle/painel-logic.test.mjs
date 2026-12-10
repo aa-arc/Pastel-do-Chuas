@@ -16,6 +16,7 @@ import {
   markStalePrintIndeterminate,
   mergeOrdersById,
   orderIsWithinPeriod,
+  ordersPathForHostname,
   paymentIsReceived,
   pendingOrdersOutsidePeriod,
   periodBounds,
@@ -29,6 +30,13 @@ const claim = (current, deviceId, options = {}) => claimPrintState(current, {
   deviceId,
   manual: options.manual || false,
   now: options.now || 1000
+});
+
+test("homologation panel uses pedidos_teste while the commercial host stays on pedidos", () => {
+  assert.equal(ordersPathForHostname("pastel-do-chuas.pages.dev"), "pedidos_teste");
+  assert.equal(ordersPathForHostname("localhost"), "pedidos_teste");
+  assert.equal(ordersPathForHostname("127.0.0.1"), "pedidos_teste");
+  assert.equal(ordersPathForHostname("aa-arc.github.io"), "pedidos");
 });
 
 test("Tomate ESC/POS packet sets 80 mm paper geometry, CP860, line spacing and cutter", () => {
