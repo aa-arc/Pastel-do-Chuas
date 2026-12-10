@@ -160,6 +160,7 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
   grid-column:1/-1;padding:24px 14px;border:1px dashed var(--bd);
   border-radius:12px;background:var(--sf);color:var(--mu);text-align:center;font-size:12.5px
 }
+.titulo-fila{grid-column:1/-1;margin:2px 0;padding:7px 10px;border-radius:8px;background:#fff7ed;color:#9a3412;font-size:12px;font-weight:800}
 
 #aviso{
   position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:50;
@@ -303,7 +304,7 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
         </div>
         <div class="linha">
           <div class="col">
-            <label for="largura-util">Larg. útil (mm)</label>
+            <label for="largura-util">Largura imprimível (mm)</label>
             <input id="largura-util" type="number" min="24" max="110" value="72">
           </div>
           <div class="col">
@@ -312,17 +313,17 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
           </div>
           <div class="col">
             <label for="canal-imp">Conexão</label>
-            <select id="canal-imp">
+            <select id="canal-imp" title="WebSerial exige uma porta serial compatível e autorização do navegador.">
               <option value="manual">Navegador / Manual</option>
-              <option value="usb">USB (WebSerial)</option>
-              <option value="rede">Wi-Fi / Ethernet</option>
+              <option value="usb">USB serial (WebSerial)</option>
+              <option value="rede">LAN (ponte HTTP/S)</option>
               <option value="bluetooth">Bluetooth (WebBLE)</option>
             </select>
           </div>
         </div>
         <div class="linha" style="justify-content:space-between">
           <div class="linha">
-            <input id="destino-imp" type="text" placeholder="Ex: /dev/ttyUSB0 ou http://192.168.0.100:9100" style="width:185px;height:30px;font-size:11.5px">
+            <input id="destino-imp" type="text" placeholder="URL da ponte HTTP(S) de impressão" title="LAN envia JSON a uma ponte HTTP(S) com CORS autorizado; o navegador não acessa ESC/POS bruto em IP:9100." style="width:185px;height:30px;font-size:11.5px">
             <span id="status-imp" class="mu" style="font-size:11px;font-weight:600">Pronta</span>
           </div>
           <div class="linha">
@@ -354,9 +355,16 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import {
-  getDatabase, ref, onValue, update, serverTimestamp,
-  query, orderByChild, limitToLast, endBefore, get
+  getDatabase, ref, onValue, update, serverTimestamp, runTransaction,
+  query, orderByChild, limitToLast, endBefore, startAfter, startAt, endAt, equalTo, get
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-database.js";
+import {
+  PRINT_STATE, buildTomateEscPosReceipt, claimPrintState, cleanPanelCaches, compareOrdersNewestFirst,
+  effectivePrintState, financialSummary, finishPrintState, historyCursorFromPage,
+  markOrderPaymentReceived, markStalePrintIndeterminate,
+  mergeOrdersById, normalizeOrderStatus, orderIsWithinPeriod, paymentIsReceived,
+  pendingOrdersOutsidePeriod, periodBounds, shouldQueueAutomaticPrint, timestampForOrder
+} from "./painel-logic.mjs";
 
 const MODO_DEMO = false;
 
@@ -374,9 +382,12 @@ const TAMANHO_PAGINA = 30;
 const DEVICE_ID = (() => {
   try {
     let id = localStorage.getItem("chuas.device_id");
-    if (!id) { id = "dev-" + Math.random().toString(36).slice(2, 10); localStorage.setItem("chuas.device_id", id); }
+    if (!id) {
+      id = "dev-" + (crypto.randomUUID?.() || Math.random().toString(36).slice(2, 14));
+      localStorage.setItem("chuas.device_id", id);
+    }
     return id;
-  } catch { return "dev-local"; }
+  } catch { return "dev-" + Math.random().toString(36).slice(2, 14); }
 })();
 
 const app = initializeApp(firebaseConfig);
@@ -405,12 +416,12 @@ const ERROS_AUTH = {
 };
 
 const ESTADOS_IMP = {
-  aguardando: { rotulo: "Imp: aguardando", cls: "tag pendente" },
-  enviando: { rotulo: "Imp: enviando...", cls: "tag confirmado" },
-  enviado: { rotulo: "Imp: enviado", cls: "tag" },
-  confirmado: { rotulo: "Imp: confirmado", cls: "tag imp-ok" },
-  falha: { rotulo: "Imp: falha", cls: "tag imp-err" },
-  incerto: { rotulo: "Imp: incerto", cls: "tag pendente" }
+  [PRINT_STATE.pending]: { rotulo: "Imp: pendente", cls: "tag pendente" },
+  [PRINT_STATE.processing]: { rotulo: "Imp: em processamento", cls: "tag confirmado" },
+  [PRINT_STATE.forwarded]: { rotulo: "Imp: encaminhado", cls: "tag" },
+  [PRINT_STATE.confirmed]: { rotulo: "Imp: confirmado", cls: "tag imp-ok" },
+  [PRINT_STATE.failed]: { rotulo: "Imp: falha", cls: "tag imp-err" },
+  [PRINT_STATE.indeterminate]: { rotulo: "Imp: resultado incerto", cls: "tag pendente" }
 };
 
 const $ = (s) => document.querySelector(s);
@@ -456,22 +467,8 @@ function atualizarRelogioBahia() {
   $("#data-bahia").textContent = `${b.dataStr} · ${b.hora}:${b.minuto} (Bahia)`;
 }
 
-function normalizarStatusPedido(st) {
-  const s = String(st || "pendente").toLowerCase();
-  if (s === "novo" || s === "pendente") return "pendente";
-  if (s === "confirmado") return "confirmado";
-  if (s === "concluido" || s === "concluído") return "concluido";
-  return "pendente";
-}
-
-function pagamentoRecebido(p) {
-  if (p.pagamentoRecebido === true || p.pago === true) return true;
-  const forma = String(p.formaPagamento || "").toLowerCase();
-  if (normalizarStatusPedido(p.status) === "concluido" && !forma.includes("dinheiro")) {
-    return p.pagamentoRecebido !== false;
-  }
-  return false;
-}
+const normalizarStatusPedido = normalizeOrderStatus;
+const pagamentoRecebido = paymentIsReceived;
 
 function normalizarItem(i) {
   if (!i || typeof i !== "object") return { q: 1, n: String(i ?? ""), pu: null, v: null };
@@ -488,6 +485,7 @@ const numero = (p) => String(p.codigo || p.id || "").slice(-6).toUpperCase();
 
 const estado = {
   pedidosMapa: new Map(),
+  financeiroMapa: new Map(),
   status: "todos",
   periodo: "hoje",
   pgto: "todos",
@@ -495,19 +493,24 @@ const estado = {
   conectado: false,
   maisAntigosDisponiveis: true,
   carregandoAntigos: false,
-  menorTimestampCarregado: null
+  menorCursorCarregado: null,
+  carregandoFinanceiro: false,
+  financeiroCompleto: false,
+  erroFinanceiro: null,
+  datasFinanceirasInvalidas: 0,
+  geracaoFinanceiro: 0,
+  financePages: new Map(),
+  pageListeners: new Map()
 };
 
-const filaImpressao = pref.ler("fila_imp", []);
-const vistosAlertas = new Set(pref.ler("vistos_alerta", []));
-let cancelarEscuta = null, cancelarConexao = null, primeiraCarga = true, processandoFila = false;
+cleanPanelCaches(localStorage);
+const filaImpressao = new Set();
+const vistosAlertas = new Set();
+let cancelarEscutas = [], primeiraCarga = true, processandoFila = false;
 let ctxAudio = null, timerAviso = null, portaSerial = null;
 let somAtivo = pref.ler("som", true);
 let volumeSom = pref.ler("volume", 80);
-
-function persistirFila() {
-  pref.gravar("fila_imp", filaImpressao.slice(-100));
-}
+let reconexaoInicializada = false;
 
 function aviso(msg) {
   const el = $("#aviso");
@@ -593,6 +596,15 @@ function aplicarConfigImpressao() {
   pref.gravar("auto", $("#auto").checked);
 }
 
+function geometriaImpressaoAtual() {
+  const paperWidthMm = Math.min(80, larguraBobinaAtual());
+  return {
+    paperWidthMm,
+    printWidthMm: Math.max(24, Math.min(72, paperWidthMm, Number($("#largura-util").value) || (paperWidthMm - 8))),
+    marginMm: Math.max(0, Math.min(15, Number($("#margem-mm").value) || 0))
+  };
+}
+
 function montarTextoComanda(p, reimpressao = false) {
   const l = (a, b) => `<div class="l"><span>${a}</span><span>${b}</span></div>`;
   const itensHtml = itensDe(p).map((i) => l(`${i.q}x ${esc(i.n)}`, i.v != null ? dinheiro(i.v) : "")).join("");
@@ -641,173 +653,393 @@ function textoPuroComanda(p, reimpressao = false) {
   return linhas.join("\n");
 }
 
-async function registrarEstadoImpressao(id, estadoImp, detalhe, reimpressao = false) {
-  const p = estado.pedidosMapa.get(id);
-  const agora = Date.now();
-  const patch = {
-    impressaoEstado: estadoImp,
-    impressaoDetalhe: detalhe,
-    impressaoAtualizadaEm: agora,
-    impressaoDispositivo: DEVICE_ID
-  };
-  if (estadoImp === "confirmado" || estadoImp === "enviado") {
-    patch.impresso = true;
-    patch.impressoEm = agora;
+function linhasEscPosComanda(p, reimpressao = false) {
+  const linhas = [
+    { text: NOME_LOJA.toUpperCase(), align: "center", bold: true },
+    { text: `PEDIDO #${numero(p)}${reimpressao ? " (REIMPRESSAO)" : ""}`, align: "center", bold: true },
+    { text: dataHoraBahia(p.criadoEm), align: "center" },
+    { text: "--------------------------------" },
+    { text: `Cliente: ${p.cliente || "-"}` },
+    { text: `Tel: ${p.telefone || "-"}` },
+    { text: `Tipo: ${modalidade(p)}${ehEntrega(p) && p.endereco ? " - " + p.endereco : ""}` }
+  ];
+  if (p.bairro) linhas.push({ text: `Bairro: ${p.bairro}` });
+  if (p.referencia) linhas.push({ text: `Ref: ${p.referencia}` });
+  if (p.gpsUrl || p.gps) linhas.push({ text: `GPS: ${p.gpsUrl || p.gps}` });
+  linhas.push({ text: "--------------------------------" });
+  for (const item of itensDe(p)) {
+    linhas.push({ text: `${item.q}x ${item.n}${item.v != null ? ` - ${dinheiro(item.v)}` : ""}` });
   }
-  if (reimpressao) {
-    patch.reimpressoEm = agora;
-    patch.reimpressoPor = DEVICE_ID;
-  }
-  if (p) {
-    Object.assign(p, patch);
-    render();
-  }
-  if (!estado.demoAtivo && db) {
-    await update(ref(db, `pedidos/${id}`), patch).catch(() => {});
-  }
+  linhas.push({ text: "--------------------------------" });
+  if (p.observacoes) linhas.push({ text: `OBS: ${p.observacoes}` });
+  linhas.push(
+    { text: `Subtotal: ${dinheiro(p.subtotal)}` },
+    { text: `Taxa entrega: ${dinheiro(p.taxaEntrega)}` },
+    { text: `TOTAL: ${dinheiro(p.total)}`, bold: true },
+    { text: `Pagamento: ${p.formaPagamento || "-"}` }
+  );
+  if (p.troco) linhas.push({ text: `Troco p/: ${dinheiro(p.troco)}` });
+  return linhas;
 }
 
-async function enviarViaCanal(p, reimpressao) {
+const IMPRESSAO_TIMEOUT_MS = 5 * 60 * 1000;
+const IMPRESSAO_LEGADO = {
+  [PRINT_STATE.pending]: "aguardando",
+  [PRINT_STATE.processing]: "enviando",
+  [PRINT_STATE.forwarded]: "enviado",
+  [PRINT_STATE.confirmed]: "confirmado",
+  [PRINT_STATE.failed]: "falha",
+  [PRINT_STATE.indeterminate]: "incerto"
+};
+
+function novoIdTentativaImpressao() {
+  return crypto.randomUUID?.() || `${DEVICE_ID}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function gravarEstadoLegadoImpressao(id, control) {
+  const existing = estado.pedidosMapa.get(id);
+  const wasPrinted = existing?.impresso === true
+    || Object.values(control.attempts || {}).some((attempt) => attempt.state === PRINT_STATE.confirmed);
+  const patch = {
+    impressaoEstado: IMPRESSAO_LEGADO[control.state],
+    impressaoDetalhe: control.detail || "",
+    impressaoAtualizadaEm: control.updatedAt || Date.now(),
+    impressaoDispositivo: control.deviceId || DEVICE_ID,
+    impresso: wasPrinted || control.state === PRINT_STATE.confirmed
+  };
+  if (control.state === PRINT_STATE.confirmed) patch.impressoEm = control.updatedAt || Date.now();
+  await update(ref(db, `pedidos/${id}`), patch);
+}
+
+async function marcarImpressaoIndeterminadaSeExpirada(id) {
+  const result = await runTransaction(
+    ref(db, `pedidos/${id}/impressaoControle`),
+    (current) => markStalePrintIndeterminate(current, Date.now(), IMPRESSAO_TIMEOUT_MS),
+    { applyLocally: false }
+  );
+  if (!result.committed) return false;
+  const control = result.snapshot.val();
+  const pedido = estado.pedidosMapa.get(id);
+  if (pedido) {
+    pedido.impressaoControle = control;
+    pedido.impressaoEstado = IMPRESSAO_LEGADO[control.state];
+    pedido.impressaoDetalhe = control.detail;
+    render();
+  }
+  await gravarEstadoLegadoImpressao(id, control);
+  return true;
+}
+
+async function migrarImpressaoLegadaIncerta(id) {
+  const pedido = estado.pedidosMapa.get(id);
+  if (!pedido || pedido.impressaoControle || pedido.impressaoEstado !== "enviando") return;
+  const now = Date.now();
+  const actorUid = auth.currentUser?.uid || "";
+  const legacyAttemptId = `legacy-${id}-${pedido.impressaoAtualizadaEm || now}`;
+  const result = await runTransaction(
+    ref(db, `pedidos/${id}/impressaoControle`),
+    (current) => current ? undefined : {
+      state: PRINT_STATE.indeterminate,
+      activeAttemptId: null,
+      updatedAt: now,
+      updatedBy: actorUid,
+      deviceId: pedido.impressaoDispositivo || "",
+      detail: "A tentativa antiga não registrou resultado; verifique a impressora antes de reimprimir.",
+      attempts: [{
+        id: legacyAttemptId,
+        state: PRINT_STATE.indeterminate,
+        startedAt: pedido.impressaoAtualizadaEm || now,
+        finishedAt: now,
+        actorUid,
+        deviceId: pedido.impressaoDispositivo || "",
+        manual: false,
+        detail: "Estado legado de processamento migrado como resultado indeterminado."
+      }]
+    },
+    { applyLocally: false }
+  );
+  if (!result.committed) return;
+  const control = result.snapshot.val();
+  pedido.impressaoControle = control;
+  pedido.impressaoEstado = IMPRESSAO_LEGADO[control.state];
+  pedido.impressaoDetalhe = control.detail;
+  await gravarEstadoLegadoImpressao(id, control);
+  render();
+}
+
+async function adquirirImpressao(id, manual) {
+  const pedido = estado.pedidosMapa.get(id);
+  const user = auth.currentUser;
+  if (!pedido || !user) throw new Error("Pedido ou sessão administrativa indisponível.");
+  const attemptId = novoIdTentativaImpressao();
+  const result = await runTransaction(
+    ref(db, `pedidos/${id}/impressaoControle`),
+    (current) => {
+      const state = current ?? {
+        state: effectivePrintState(pedido),
+        attempts: []
+      };
+      return claimPrintState(state, {
+        attemptId,
+        actorUid: user.uid,
+        deviceId: DEVICE_ID,
+        manual,
+        now: Date.now()
+      });
+    },
+    { applyLocally: false }
+  );
+  if (!result.committed) return null;
+  const control = result.snapshot.val();
+  pedido.impressaoControle = control;
+  pedido.impressaoEstado = IMPRESSAO_LEGADO[PRINT_STATE.processing];
+  pedido.impressaoDetalhe = manual ? "Reimpressão manual em processamento." : "Impressão em processamento.";
+  render();
+  await gravarEstadoLegadoImpressao(id, control);
+  return { attemptId, control, pedido: { ...pedido } };
+}
+
+async function concluirTentativaImpressao(id, attemptId, result) {
+  const user = auth.currentUser;
+  const transaction = await runTransaction(
+    ref(db, `pedidos/${id}/impressaoControle`),
+    (current) => finishPrintState(current, attemptId, result.estado, result.detalhe, {
+      actorUid: user?.uid,
+      deviceId: DEVICE_ID,
+      now: Date.now()
+    }),
+    { applyLocally: false }
+  );
+  if (!transaction.committed) {
+    throw new Error("O resultado da tentativa não pôde ser confirmado no Firebase; não tente imprimir novamente automaticamente.");
+  }
+  const control = transaction.snapshot.val();
+  const pedido = estado.pedidosMapa.get(id);
+  if (pedido) {
+    pedido.impressaoControle = control;
+    pedido.impressaoEstado = IMPRESSAO_LEGADO[control.state];
+    pedido.impressaoDetalhe = control.detail;
+    pedido.impresso = pedido.impresso === true || control.state === PRINT_STATE.confirmed;
+    render();
+  }
+  await gravarEstadoLegadoImpressao(id, control);
+}
+
+async function enviarViaCanal(p, reimpressao, { allowPortSelection = false } = {}) {
   const canal = $("#canal-imp").value;
   const destino = $("#destino-imp").value.trim();
 
   if (canal === "usb") {
+    if (!window.isSecureContext) {
+      return { estado: PRINT_STATE.failed, detalhe: "WebSerial exige um contexto seguro HTTPS." };
+    }
     if (!("serial" in navigator)) {
-      return { estado: "falha", detalhe: "WebSerial não suportado neste navegador/dispositivo." };
+      return { estado: PRINT_STATE.failed, detalhe: "WebSerial não suportado neste navegador/dispositivo." };
+    }
+    let writer;
+    try {
+      if (!portaSerial) {
+        const ports = await navigator.serial.getPorts();
+        if (ports.length === 1) portaSerial = ports[0];
+        else if (ports.length > 1 && !allowPortSelection) {
+          return { estado: PRINT_STATE.failed, detalhe: "Há várias portas serial autorizadas. Use Teste para selecionar a impressora antes de ativar a impressão automática." };
+        }
+      }
+      if (!portaSerial && allowPortSelection) portaSerial = await navigator.serial.requestPort();
+      if (!portaSerial) {
+        return { estado: PRINT_STATE.failed, detalhe: "Nenhuma porta serial autorizada. Use Teste para selecionar uma, se a impressora expuser WebSerial." };
+      }
+      if (!portaSerial.writable) await portaSerial.open({ baudRate: 9600 });
+      writer = portaSerial.writable.getWriter();
+    } catch (e) {
+      return { estado: PRINT_STATE.failed, detalhe: "Falha ao selecionar ou conectar a porta USB serial: " + (e.message || "erro de conexão") };
     }
     try {
-      if (!portaSerial) portaSerial = await navigator.serial.requestPort();
-      if (!portaSerial.writable) await portaSerial.open({ baudRate: 9600 });
-      const writer = portaSerial.writable.getWriter();
-      await writer.write(new TextEncoder().encode(textoPuroComanda(p, reimpressao)));
-      writer.releaseLock();
-      $("#status-imp").textContent = "USB conectado";
-      return { estado: "enviado", detalhe: "Enviado via USB serial (sem confirmação de papel do hardware)." };
+      const payload = $("#perfil").value === "tomate"
+        ? buildTomateEscPosReceipt(linhasEscPosComanda(p, reimpressao), geometriaImpressaoAtual())
+        : new TextEncoder().encode(textoPuroComanda(p, reimpressao));
+      await writer.write(payload);
+      $("#status-imp").textContent = "USB serial enviado";
+      return { estado: PRINT_STATE.forwarded, detalhe: "Dados enviados à porta serial; isso não confirma a impressão física." };
     } catch (e) {
-      return { estado: "falha", detalhe: "Falha USB: " + (e.message || "erro de escrita") };
+      return { estado: PRINT_STATE.indeterminate, detalhe: "A escrita USB foi interrompida; verifique a impressora antes de reimprimir." };
+    } finally {
+      try { writer?.releaseLock(); } catch {}
     }
   }
 
   if (canal === "rede") {
-    if (!destino) return { estado: "falha", detalhe: "Informe a URL/IP do agente ou ponte de rede." };
+    if (!destino) return { estado: PRINT_STATE.failed, detalhe: "Informe a URL/IP do agente ou ponte de rede." };
     try {
       const resp = await fetch(destino, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pedidoId: p.id, codigo: numero(p), reimpressao, texto: textoPuroComanda(p, reimpressao) })
       });
-      if (!resp.ok) return { estado: "falha", detalhe: `Servidor/agente respondeu HTTP ${resp.status}.` };
+      if (!resp.ok) return { estado: PRINT_STATE.indeterminate, detalhe: `O agente respondeu HTTP ${resp.status}; verifique antes de reimprimir.` };
       const data = await resp.json().catch(() => ({}));
-      if (data.confirmado === true) return { estado: "confirmado", detalhe: "Confirmado pela impressora/agente de rede." };
-      return { estado: "enviado", detalhe: "Enviado ao endpoint de rede." };
+      if (data.confirmado === true) return { estado: PRINT_STATE.confirmed, detalhe: "Confirmado pela impressora/agente de rede." };
+      return { estado: PRINT_STATE.forwarded, detalhe: "Encaminhado ao endpoint de rede; sem confirmação física da impressora." };
     } catch {
-      return { estado: "incerto", detalhe: "Sem resposta conclusiva de rede/CORS; verifique se imprimiu antes de tentar de novo." };
+      return { estado: PRINT_STATE.indeterminate, detalhe: "Sem resposta conclusiva de rede; verifique se imprimiu antes de tentar de novo." };
     }
   }
 
   if (canal === "bluetooth") {
     if (!("bluetooth" in navigator)) {
-      return { estado: "falha", detalhe: "WebBluetooth não disponível neste navegador/plataforma." };
+      return { estado: PRINT_STATE.failed, detalhe: "WebBluetooth não disponível neste navegador/plataforma." };
     }
     try {
       const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: ["000018f0-0000-1000-8000-00805f9b34fb"] });
-      if (!device.gatt) return { estado: "falha", detalhe: "Dispositivo Bluetooth sem GATT acessível." };
+      if (!device.gatt) return { estado: PRINT_STATE.failed, detalhe: "Dispositivo Bluetooth sem GATT acessível." };
       const server = await device.gatt.connect();
-      if (!server.connected) return { estado: "falha", detalhe: "Conexão Bluetooth encerrada antes do envio." };
+      if (!server.connected) return { estado: PRINT_STATE.failed, detalhe: "Conexão Bluetooth encerrada antes do envio." };
       $("#status-imp").textContent = "BLE conectado";
-      return { estado: "incerto", detalhe: "Conectado via BLE; envio raw requer serviço/característica específica da impressora." };
+      return { estado: PRINT_STATE.failed, detalhe: "A conexão BLE foi estabelecida, mas o protocolo de impressão não foi enviado." };
     } catch (e) {
-      return { estado: "falha", detalhe: "Bluetooth: " + (e.message || "cancelado ou sem suporte") };
+      return { estado: PRINT_STATE.failed, detalhe: "Bluetooth: " + (e.message || "cancelado ou sem suporte") };
     }
   }
 
   /* Padrão: manual via janela de impressão do navegador */
   $("#comanda").innerHTML = montarTextoComanda(p, reimpressao);
   window.print();
-  return { estado: "incerto", detalhe: "Diálogo do navegador acionado; confirme manualmente se a impressão saiu." };
+  return { estado: PRINT_STATE.indeterminate, detalhe: "Diálogo acionado; confirme a saída física antes de uma nova tentativa." };
 }
 
-async function executarImpressaoPedido(id, { manual = false, forcar = false } = {}) {
-  const p = estado.pedidosMapa.get(id);
-  if (!p) return;
-
-  if (!manual && !forcar) {
-    if (p.impressaoEstado === "confirmado" || p.impressaoEstado === "enviado" || p.impresso === true) return;
-    if (p.impressaoEstado === "incerto") return;
+async function executarImpressaoPedido(id, { manual = false } = {}) {
+  const pedido = estado.pedidosMapa.get(id);
+  if (!pedido) return "ausente";
+  if (manual) {
+    const state = effectivePrintState(pedido);
+    const extra = state === PRINT_STATE.indeterminate || state === PRINT_STATE.processing
+      ? "\nO resultado anterior é incerto; confirme fisicamente a impressora antes de continuar."
+      : "";
+    if (!window.confirm(`Reimprimir o pedido #${numero(pedido)} pode gerar uma comanda duplicada.${extra}\n\nDeseja continuar?`)) {
+      return "cancelado";
+    }
   }
 
-  await registrarEstadoImpressao(id, "enviando", manual ? "Reimpressão manual em andamento..." : "Enviando para impressão...", manual);
-  const res = await enviarViaCanal(p, manual);
-  await registrarEstadoImpressao(id, res.estado, res.detalhe, manual);
-  if (res.estado === "falha" || res.estado === "incerto") aviso(res.detalhe);
+  let claim;
+  try {
+    claim = await adquirirImpressao(id, manual);
+  } catch (error) {
+    aviso("Não foi possível reservar a impressão no Firebase. Nenhum envio foi iniciado.");
+    return "erro";
+  }
+  if (!claim) {
+    const current = estado.pedidosMapa.get(id);
+    if (current?.impressaoControle?.state === PRINT_STATE.processing) {
+      void marcarImpressaoIndeterminadaSeExpirada(id).catch(() => {});
+      if (manual) aviso("Já existe uma tentativa em processamento. Aguarde a reconciliação antes de reimprimir.");
+    } else if (manual) {
+      aviso("A impressão não foi reservada. Verifique a conexão e o estado atual do pedido.");
+    }
+    return "ocupado";
+  }
+
+  let result;
+  try {
+    result = await enviarViaCanal(claim.pedido, manual, { allowPortSelection: manual });
+    await concluirTentativaImpressao(id, claim.attemptId, result);
+  } catch (error) {
+    aviso(error.message || "Não foi possível persistir o resultado; a impressão não será reenviada automaticamente.");
+    return "indeterminado";
+  }
+  if (result.estado === PRINT_STATE.failed || result.estado === PRINT_STATE.indeterminate) aviso(result.detalhe);
+  return result.estado;
 }
 
 function enfileirarAutomatico(id) {
   const p = estado.pedidosMapa.get(id);
-  if (!p) return;
-  if (p.impresso === true || p.impressaoEstado === "confirmado" || p.impressaoEstado === "enviado" || p.impressaoEstado === "incerto") return;
-  if (!filaImpressao.includes(id)) {
-    filaImpressao.push(id);
-    persistirFila();
-  }
-  registrarEstadoImpressao(id, "aguardando", "Na fila automática de impressão.", false);
-  processarFilaImpressao();
+  if (!p || !shouldQueueAutomaticPrint(p)) return;
+  filaImpressao.add(id);
+  void (async () => {
+    try {
+      if (!p.impressaoControle) {
+        const initialState = effectivePrintState(p);
+        const result = await runTransaction(
+          ref(db, `pedidos/${id}/impressaoControle`),
+          (current) => current ? undefined : {
+            state: initialState,
+            activeAttemptId: null,
+            updatedAt: Date.now(),
+            updatedBy: auth.currentUser?.uid || "",
+            deviceId: DEVICE_ID,
+            detail: "Aguardando processamento da fila automática.",
+            attempts: []
+          },
+          { applyLocally: false }
+        );
+        const stored = result.snapshot.val();
+        if (stored) p.impressaoControle = stored;
+      }
+      await processarFilaImpressao();
+    } catch {
+      filaImpressao.delete(id);
+      aviso("Não foi possível registrar a fila de impressão no Firebase. Nenhum envio foi iniciado.");
+    }
+  })();
 }
 
 async function processarFilaImpressao() {
-  if (processandoFila || !$("#auto").checked) return;
+  if (processandoFila || !$("#auto").checked || !estado.conectado || estado.demoAtivo) return;
   processandoFila = true;
-  while (filaImpressao.length) {
-    const id = filaImpressao.shift();
-    persistirFila();
-    const p = estado.pedidosMapa.get(id);
-    if (!p || p.impresso === true || p.impressaoEstado === "confirmado" || p.impressaoEstado === "enviado") continue;
-    await executarImpressaoPedido(id, { manual: false, forcar: false });
-    await new Promise((r) => setTimeout(r, 500));
+  try {
+    while (filaImpressao.size && $("#auto").checked && estado.conectado) {
+      const id = filaImpressao.values().next().value;
+      const result = await executarImpressaoPedido(id);
+      if (result !== "indeterminado" || estado.pedidosMapa.get(id)?.impressaoControle?.state !== PRINT_STATE.processing) {
+        filaImpressao.delete(id);
+      }
+      if (result === "indeterminado" || result === "erro") filaImpressao.delete(id);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  } finally {
+    processandoFila = false;
   }
-  processandoFila = false;
 }
 
 /* Pedidos, histórico e métricas */
 function listaOrdenada() {
-  return [...estado.pedidosMapa.values()].sort((a, b) => (b.criadoEm ?? 0) - (a.criadoEm ?? 0));
-}
-
-function dentroDoPeriodo(ms, per, agoraMs) {
-  if (per === "todos") return true;
-  if (!ms) return false;
-  const b = bahiaParts(ms);
-  const hoje = bahiaParts(agoraMs);
-  if (per === "hoje") return b.chaveDia === hoje.chaveDia;
-  if (per === "semana") {
-    const diffDias = (agoraMs - ms) / 86400000;
-    return diffDias >= 0 && diffDias < 7;
-  }
-  if (per === "mes") return b.chaveMes === hoje.chaveMes;
-  if (per === "ano") return b.anoStr === hoje.anoStr;
-  if (per.startsWith("m:")) return b.chaveMes === per.slice(2);
-  return true;
+  return [...estado.pedidosMapa.values()].sort(compareOrdersNewestFirst);
 }
 
 function pedidosNoPeriodo() {
-  const agoraMs = Date.now();
-  return listaOrdenada().filter((p) => dentroDoPeriodo(p.criadoEm, estado.periodo, agoraMs));
+  if (estado.periodo === "todos") return listaOrdenada();
+  const bounds = periodBounds(estado.periodo);
+  return listaOrdenada().filter((pedido) => orderIsWithinPeriod(pedido, bounds));
 }
 
 function filtrarPedidos() {
-  return pedidosNoPeriodo().filter((p) => {
+  return pedidosNoPeriodo().filter(pedidoPassaFiltros);
+}
+
+function pedidoPassaFiltros(p) {
     const st = normalizarStatusPedido(p.status);
     if (estado.status !== "todos" && st !== estado.status) return false;
     const pago = pagamentoRecebido(p);
     if (estado.pgto === "recebido" && !pago) return false;
     if (estado.pgto === "pendente_pgto" && pago) return false;
     return true;
-  });
+}
+
+function pendentesForaDoPeriodo() {
+  if (estado.periodo === "todos") return [];
+  return pendingOrdersOutsidePeriod(
+    listaOrdenada(),
+    estado.periodo,
+    periodBounds(estado.periodo),
+    pedidoPassaFiltros
+  );
 }
 
 function atualizarMeses() {
   const meses = [...new Set(
-    listaOrdenada().filter((p) => p.criadoEm).map((p) => bahiaParts(p.criadoEm).chaveMes)
+    [...estado.pedidosMapa.values(), ...estado.financeiroMapa.values()]
+      .map(timestampForOrder)
+      .filter((timestamp) => timestamp !== null)
+      .map((timestamp) => bahiaParts(timestamp).chaveMes)
   )].sort().reverse();
   $("#meses").innerHTML = meses.map((m) => `<option value="m:${m}">${m.slice(5)}/${m.slice(0, 4)}</option>`).join("");
   $("#periodo").value = estado.periodo;
@@ -815,16 +1047,14 @@ function atualizarMeses() {
 
 function cartaoPedido(p) {
   const st = normalizarStatusPedido(p.status);
-  const impKey = p.impressaoEstado || (p.impresso ? "confirmado" : "aguardando");
-  const impInfo = ESTADOS_IMP[impKey] || ESTADOS_IMP.aguardando;
+  const impKey = effectivePrintState(p);
+  const impInfo = ESTADOS_IMP[impKey] || ESTADOS_IMP[PRINT_STATE.pending];
   const pago = pagamentoRecebido(p);
   const itensHtml = itensDe(p).map((i) =>
     `<tr><td class="qtd">${i.q}x</td><td>${esc(i.n)}</td><td class="val">${i.v != null ? dinheiro(i.v) : "-"}</td></tr>`
   ).join("");
 
-  const pgtoTxt = p.troco
-    ? `${esc(p.formaPagamento || "-")} · Troco p/ ${dinheiro(p.troco)}`
-    : `${esc(p.formaPagamento || "-")} (${pago ? "Recebido" : "A confirmar"})`;
+  const pgtoTxt = `${esc(p.formaPagamento || "-")}${p.troco ? ` · Troco p/ ${dinheiro(p.troco)}` : ""} (${pago ? "Pago" : "Pendente"})`;
 
   const gpsLink = p.gpsUrl || (p.gps ? `https://www.google.com/maps?q=${encodeURIComponent(p.gps)}` : "");
   const destinoTxt = ehEntrega(p)
@@ -839,7 +1069,7 @@ function cartaoPedido(p) {
     </div>
     <div class="tags">
       <span class="tag ${st}">${st.charAt(0).toUpperCase() + st.slice(1)}</span>
-      <span class="${impInfo.cls}" title="${esc(p.impressaoDetalhe || impInfo.rotulo)}">${impInfo.rotulo}</span>
+      <span class="${impInfo.cls}" title="${esc(p.impressaoControle?.detail || p.impressaoDetalhe || impInfo.rotulo)}">${impInfo.rotulo}</span>
     </div>
   </div>
 
@@ -861,7 +1091,7 @@ function cartaoPedido(p) {
       <strong>${dinheiro(p.total)}</strong>
     </div>
     <div class="acoes">
-      <button class="btn" data-a="reimprimir">${p.impressaoEstado ? "Reimprimir" : "Imprimir"}</button>
+      <button class="btn" data-a="reimprimir">${impKey === PRINT_STATE.pending ? "Imprimir" : "Reimprimir"}</button>
       ${st === "pendente" ? '<button class="btn" data-a="confirmar">Confirmar</button>' : ""}
       ${st !== "concluido" ? '<button class="btn pri" data-a="concluir">Concluir</button>' : ""}
       ${!pago ? '<button class="btn ok" data-a="marcar-pago">Marcar pago</button>' : ""}
@@ -872,67 +1102,73 @@ function cartaoPedido(p) {
 
 function render() {
   atualizarRelogioBahia();
-  const basePeriodo = pedidosNoPeriodo();
   const visiveis = filtrarPedidos();
-
-  const totalQtd = basePeriodo.length;
-  const pendentesQtd = basePeriodo.filter((p) => normalizarStatusPedido(p.status) === "pendente").length;
-  const confirmadosQtd = basePeriodo.filter((p) => normalizarStatusPedido(p.status) === "confirmado").length;
-  const concluidosLista = basePeriodo.filter((p) => normalizarStatusPedido(p.status) === "concluido");
-
-  const faturamentoConcluidos = concluidosLista.reduce((s, p) => s + (Number(p.total) || 0), 0);
-  const faturamentoRecebido = basePeriodo
-    .filter((p) => pagamentoRecebido(p))
-    .reduce((s, p) => s + (Number(p.total) || 0), 0);
+  const pendentesFora = pendentesForaDoPeriodo();
+  const pedidosExibidos = [...visiveis, ...pendentesFora];
+  const pedidosFinanceiros = [...estado.financeiroMapa.values()];
+  const financeiro = financialSummary(pedidosFinanceiros);
+  const financeiroOk = estado.financeiroCompleto && !estado.erroFinanceiro && estado.datasFinanceirasInvalidas === 0;
+  const valoresOk = financeiroOk && financeiro.invalidAmounts === 0 && estado.datasFinanceirasInvalidas === 0;
+  const valorOuEstado = (centavos) => valoresOk ? dinheiro(centavos / 100) : (estado.erroFinanceiro ? "Indisponível" : "—");
 
   const badgePend = $("#badge-pendentes");
-  badgePend.textContent = `${pendentesQtd} pendente${pendentesQtd === 1 ? "" : "s"}`;
-  badgePend.classList.toggle("escondido", pendentesQtd === 0);
+  const pendentesQtd = pedidosFinanceiros.filter((p) => normalizarStatusPedido(p.status) === "pendente").length;
+  badgePend.textContent = financeiroOk ? `${pendentesQtd} pendente${pendentesQtd === 1 ? "" : "s"}` : "Pendentes: carregando";
+  badgePend.classList.toggle("escondido", financeiroOk && pendentesQtd === 0);
 
   $("#resumo").innerHTML = `
-    <div><span>Pedidos (período)</span><strong>${totalQtd}</strong><small>Exibindo ${visiveis.length}</small></div>
-    <div><span>Pendentes</span><strong>${pendentesQtd}</strong><small>Aguardando preparo</small></div>
-    <div><span>Confirmados</span><strong>${confirmadosQtd}</strong><small>Em andamento</small></div>
-    <div><span>Concluídos</span><strong>${concluidosLista.length}</strong><small>Venda concluída: ${dinheiro(faturamentoConcluidos)}</small></div>
-    <div><span>Recebido em caixa</span><strong>${dinheiro(faturamentoRecebido)}</strong><small>Pagamentos confirmados</small></div>
+    <div><span>Pedidos (período)</span><strong>${financeiroOk ? financeiro.orders : "—"}</strong><small>${estado.carregandoFinanceiro ? "Calculando período completo..." : `Exibindo ${pedidosExibidos.length} pedidos operacionais`}</small></div>
+    <div><span>Pendentes</span><strong>${financeiroOk ? pedidosFinanceiros.filter((p) => normalizarStatusPedido(p.status) === "pendente").length : "—"}</strong><small>Aguardando preparo</small></div>
+    <div><span>Confirmados</span><strong>${financeiroOk ? pedidosFinanceiros.filter((p) => normalizarStatusPedido(p.status) === "confirmado").length : "—"}</strong><small>Em andamento</small></div>
+    <div><span>Concluídos</span><strong>${financeiroOk ? financeiro.completed : "—"}</strong><small>Valor concluído: ${valorOuEstado(financeiro.completedCents)}</small></div>
+    <div><span>Valor dos pedidos</span><strong>${valorOuEstado(financeiro.totalCents)}</strong><small>Total do período</small></div>
+    <div><span>Recebido em caixa</span><strong>${valorOuEstado(financeiro.receivedCents)}</strong><small>Pagamentos confirmados</small></div>
+    <div><span>Pendente de pagamento</span><strong>${valorOuEstado(financeiro.pendingCents)}</strong><small>Pedidos ainda não pagos</small></div>
+    ${financeiro.invalidAmounts || estado.datasFinanceirasInvalidas ? `<div><span>Dados financeiros</span><strong>Incompletos</strong><small>${financeiro.invalidAmounts} valor(es) inválido(s), ${estado.datasFinanceirasInvalidas} data(s) não verificável(is)</small></div>` : ""}
   `;
 
-  $("#info-paginacao").textContent = `Histórico carregado: ${estado.pedidosMapa.size} registro(s)${estado.maisAntigosDisponiveis ? "" : " · Fim do histórico"}`;
+  const statusFinanceiro = estado.erroFinanceiro
+    ? `Falha nos totais: ${estado.erroFinanceiro}`
+    : estado.carregandoFinanceiro
+      ? "Carregando todos os pedidos do período..."
+      : estado.financeiroCompleto
+        ? (financeiro.invalidAmounts || estado.datasFinanceirasInvalidas ? "Totais incompletos: há dados históricos inválidos." : "Totais completos.")
+        : "Totais ainda não confirmados.";
+  $("#info-paginacao").textContent = `Histórico exibido: ${estado.pedidosMapa.size} pedido(s)${estado.maisAntigosDisponiveis ? "" : " · Fim da lista"} · ${statusFinanceiro}`;
   $("#btn-mais-hist").disabled = estado.carregandoAntigos || !estado.maisAntigosDisponiveis || estado.demoAtivo;
 
-  $("#lista").innerHTML = visiveis.length
-    ? visiveis.map(cartaoPedido).join("")
+  $("#lista").innerHTML = pedidosExibidos.length
+    ? `${pendentesFora.length ? `<h2 class="titulo-fila">Pendentes fora do período selecionado (${pendentesFora.length})</h2>` : ""}${visiveis.map(cartaoPedido).join("")}${pendentesFora.map(cartaoPedido).join("")}`
     : '<p class="vazio">Nenhum pedido encontrado para os filtros selecionados.</p>';
 }
 
 function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
   let novosPendentesDetectados = 0;
-
   for (const reg of novosRegistros) {
     if (!reg || !reg.id) continue;
     const anterior = estado.pedidosMapa.get(reg.id);
     const combinado = { ...(anterior || {}), ...reg };
     estado.pedidosMapa.set(reg.id, combinado);
 
-    if (combinado.criadoEm && (!estado.menorTimestampCarregado || combinado.criadoEm < estado.menorTimestampCarregado)) {
-      estado.menorTimestampCarregado = combinado.criadoEm;
-    }
-
     const st = normalizarStatusPedido(combinado.status);
+    if (!combinado.impressaoControle && combinado.impressaoEstado === "enviando") {
+      void migrarImpressaoLegadaIncerta(reg.id).catch(() => {
+        aviso("Não foi possível reconciliar uma impressão antiga; nenhum reenvio automático será feito.");
+      });
+    }
     const jaVisto = vistosAlertas.has(reg.id);
-
     if (!jaVisto) {
       vistosAlertas.add(reg.id);
       if (st === "pendente" && tocarAlertaEmNovos) {
         novosPendentesDetectados++;
       }
-      if ($("#auto").checked && st === "pendente" && !combinado.impresso) {
-        enfileirarAutomatico(reg.id);
-      }
     }
+    if ($("#auto").checked && estado.conectado) enfileirarAutomatico(reg.id);
   }
 
-  pref.gravar("vistos_alerta", [...vistosAlertas].slice(-300));
+  mergeOrdersById(estado.financeiroMapa, novosRegistros.filter((order) =>
+    orderIsWithinPeriod(order, periodBounds(estado.periodo))
+  ));
   atualizarMeses();
   render();
 
@@ -942,14 +1178,15 @@ function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
 }
 
 async function carregarMaisAntigos() {
-  if (estado.demoAtivo || estado.carregandoAntigos || !estado.maisAntigosDisponiveis || !estado.menorTimestampCarregado) return;
+  const cursor = estado.menorCursorCarregado;
+  if (estado.demoAtivo || estado.carregandoAntigos || !estado.maisAntigosDisponiveis || !cursor) return;
   estado.carregandoAntigos = true;
   render();
   try {
     const qAntigos = query(
       ref(db, "pedidos"),
       orderByChild("criadoEm"),
-      endBefore(estado.menorTimestampCarregado - 1),
+      endBefore(cursor.value, cursor.key),
       limitToLast(TAMANHO_PAGINA)
     );
     const snap = await get(qAntigos);
@@ -959,7 +1196,19 @@ async function carregarMaisAntigos() {
     });
     if (itens.length < TAMANHO_PAGINA) estado.maisAntigosDisponiveis = false;
     if (itens.length > 0) {
+      const cursor = historyCursorFromPage(itens);
+      estado.menorCursorCarregado = cursor;
+      const first = itens[0];
       reconciliarPedidos(itens, false);
+      const pageKey = `${first.criadoEm}|${first.id}`;
+      if (!estado.pageListeners.has(pageKey)) {
+        const unsubscribe = onValue(qAntigos, (pageSnap) => {
+          const currentPage = [];
+          pageSnap.forEach((child) => currentPage.push({ id: child.key, ...child.val() }));
+          reconciliarPedidos(currentPage, false);
+        }, (error) => aviso("Falha na atualização do histórico: " + error.message));
+        estado.pageListeners.set(pageKey, unsubscribe);
+      }
     }
   } catch (e) {
     aviso("Falha ao carregar histórico antigo (verifique o índice criadoEm no Realtime Database): " + e.message);
@@ -969,33 +1218,218 @@ async function carregarMaisAntigos() {
   }
 }
 
+function transformarSnapshot(snapshot) {
+  const items = [];
+  snapshot.forEach((child) => items.push({ id: child.key, ...child.val() }));
+  return items;
+}
+
+function queryFinanceira(bounds, cursor = null, semData = false) {
+  const constraints = [orderByChild("criadoEm")];
+  if (semData) {
+    constraints.push(equalTo(null));
+  } else {
+    if (cursor) constraints.push(startAfter(cursor.value, cursor.key));
+    else if (bounds.start !== null) constraints.push(startAt(bounds.start));
+    if (bounds.end !== null) constraints.push(endAt(bounds.end - 1));
+  }
+  if (!semData) constraints.push(limitToFirst(TAMANHO_PAGINA));
+  return query(ref(db, "pedidos"), ...constraints);
+}
+
+function assinarPaginaFinanceira(pageKey, pageQuery, bounds) {
+  if (estado.financePages.has(pageKey)) return;
+  const unsubscribe = onValue(pageQuery, (snapshot) => {
+    const snapshotRecords = transformarSnapshot(snapshot);
+    if (pageKey === "legacy-null-date") {
+      estado.datasFinanceirasInvalidas = snapshotRecords.filter((order) => timestampForOrder(order) === null).length;
+    }
+    const records = snapshotRecords.filter((order) =>
+      estado.periodo === "todos" || orderIsWithinPeriod(order, bounds)
+    );
+    mergeOrdersById(estado.financeiroMapa, records);
+    atualizarMeses();
+    render();
+  }, (error) => {
+    estado.financeiroCompleto = false;
+    estado.erroFinanceiro = error.message || "Falha na leitura do período.";
+    estado.carregandoFinanceiro = false;
+    render();
+  });
+  estado.financePages.set(pageKey, unsubscribe);
+}
+
+function limparAssinaturasFinanceiras() {
+  for (const unsubscribe of estado.financePages.values()) unsubscribe();
+  estado.financePages.clear();
+}
+
+async function carregarFinanceiro() {
+  if (estado.demoAtivo || !estado.conectado) return;
+  const generation = ++estado.geracaoFinanceiro;
+  limparAssinaturasFinanceiras();
+  estado.financeiroMapa.clear();
+  estado.carregandoFinanceiro = true;
+  estado.financeiroCompleto = false;
+  estado.erroFinanceiro = null;
+  estado.datasFinanceirasInvalidas = 0;
+  render();
+
+  try {
+    const bounds = periodBounds(estado.periodo);
+    let cursor = null;
+    let pageNumber = 0;
+    while (generation === estado.geracaoFinanceiro && estado.conectado) {
+      const pageQuery = queryFinanceira(bounds, cursor);
+      const snapshot = await get(pageQuery);
+      if (generation !== estado.geracaoFinanceiro) return;
+      const items = transformarSnapshot(snapshot).filter((order) =>
+        estado.periodo === "todos" || orderIsWithinPeriod(order, bounds)
+      );
+      mergeOrdersById(estado.financeiroMapa, items);
+      if (items.length) assinarPaginaFinanceira(`date-${pageNumber}`, pageQuery, bounds);
+      const rawItems = transformarSnapshot(snapshot);
+      if (rawItems.length < TAMANHO_PAGINA) break;
+      const last = rawItems[rawItems.length - 1];
+      cursor = { value: last.criadoEm ?? null, key: last.id };
+      pageNumber++;
+    }
+
+    if (generation === estado.geracaoFinanceiro && estado.periodo !== "todos" && estado.conectado) {
+      const legacyQuery = queryFinanceira(bounds, null, true);
+      const legacySnapshot = await get(legacyQuery);
+      const legacyRecords = transformarSnapshot(legacySnapshot);
+      estado.datasFinanceirasInvalidas = legacyRecords.filter((order) => timestampForOrder(order) === null).length;
+      const legacyItems = legacyRecords.filter((order) => orderIsWithinPeriod(order, bounds));
+      mergeOrdersById(estado.financeiroMapa, legacyItems);
+      if (legacyRecords.length) assinarPaginaFinanceira("legacy-null-date", legacyQuery, bounds);
+    }
+
+    if (generation === estado.geracaoFinanceiro) {
+      estado.financeiroCompleto = estado.conectado;
+      if (!estado.conectado) estado.erroFinanceiro = "A conexão foi interrompida durante a consulta.";
+    }
+  } catch (error) {
+    if (generation === estado.geracaoFinanceiro) {
+      estado.erroFinanceiro = error.message || "Falha ao consultar os pedidos do período.";
+      estado.financeiroCompleto = false;
+    }
+  } finally {
+    if (generation === estado.geracaoFinanceiro) {
+      estado.carregandoFinanceiro = false;
+      atualizarMeses();
+      render();
+    }
+  }
+}
+
+async function reconciliarOperacionaisPendentes() {
+  if (estado.demoAtivo || !estado.conectado) return;
+  try {
+    const statusQueries = ["pendente", "novo"].map((status) =>
+      get(query(ref(db, "pedidos"), orderByChild("status"), equalTo(status)))
+    );
+    const snapshots = await Promise.all(statusQueries);
+    if (!estado.conectado) return;
+    const records = snapshots.flatMap(transformarSnapshot);
+    reconciliarPedidos(records, false);
+    for (const order of records) {
+      if (shouldQueueAutomaticPrint(order) && $("#auto").checked) enfileirarAutomatico(order.id);
+    }
+  } catch (error) {
+    aviso("Falha ao recuperar pedidos operacionais pendentes; tente novamente após a reconexão.");
+  }
+}
+
+async function recuperarImpressaoInterrompida(snapshot) {
+  const records = transformarSnapshot(snapshot);
+  reconciliarPedidos(records, false);
+  for (const order of records) {
+    try {
+      await marcarImpressaoIndeterminadaSeExpirada(order.id);
+    } catch {
+      aviso("Não foi possível reconciliar uma impressão interrompida. Nenhum reenvio automático será feito.");
+    }
+  }
+}
+
 function iniciarEscutaTempoReal() {
-  cancelarEscuta?.();
-  cancelarConexao?.();
+  cancelarEscutas.forEach((unsubscribe) => unsubscribe());
+  cancelarEscutas = [];
+  for (const unsubscribe of estado.pageListeners.values()) unsubscribe();
+  estado.pageListeners.clear();
   primeiraCarga = true;
   estado.maisAntigosDisponiveis = true;
-  estado.menorTimestampCarregado = null;
+  estado.menorCursorCarregado = null;
+  reconexaoInicializada = false;
 
-  cancelarConexao = onValue(ref(db, ".info/connected"), (snap) => {
+  cancelarEscutas.push(onValue(ref(db, ".info/connected"), (snap) => {
+    const estavaConectado = estado.conectado;
     estado.conectado = Boolean(snap.val());
     const pill = $("#status-conexao");
     pill.textContent = estado.conectado ? "Online" : "Offline";
     pill.className = `pill ${estado.conectado ? "on" : "off"}`;
-  });
+    if (!estado.conectado) {
+      reconexaoInicializada = false;
+      estado.financeiroCompleto = false;
+      render();
+      return;
+    }
+    if (!estavaConectado || !reconexaoInicializada) {
+      reconexaoInicializada = true;
+      void reconciliarOperacionaisPendentes();
+      void carregarFinanceiro();
+      if ($("#auto").checked) {
+        for (const order of estado.pedidosMapa.values()) enfileirarAutomatico(order.id);
+      }
+    }
+  }));
 
   const qRecentes = query(ref(db, "pedidos"), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
-  cancelarEscuta = onValue(qRecentes, (snap) => {
-    const itens = [];
-    snap.forEach((child) => {
-      itens.push({ id: child.key, ...child.val() });
-    });
+  cancelarEscutas.push(onValue(qRecentes, (snap) => {
+    const itens = transformarSnapshot(snap);
+    if (itens.length) {
+      const candidate = historyCursorFromPage(itens);
+      const current = estado.menorCursorCarregado;
+      const candidateEarlier = !current
+        || (candidate.value === null && current.value !== null)
+        || (candidate.value !== null && current.value !== null
+          && (Number(candidate.value) < Number(current.value)
+            || (Number(candidate.value) === Number(current.value) && candidate.key < current.key)));
+      if (candidateEarlier) estado.menorCursorCarregado = candidate;
+      if (primeiraCarga) estado.maisAntigosDisponiveis = itens.length === TAMANHO_PAGINA;
+    }
     const dispararAlerta = !primeiraCarga;
     primeiraCarga = false;
     reconciliarPedidos(itens, dispararAlerta);
-    if ($("#auto").checked) processarFilaImpressao();
-  }, (e) => {
-    aviso("Erro na escuta de pedidos: " + e.message);
-  });
+  }, (e) => aviso("Erro na escuta de pedidos: " + e.message)));
+
+  for (const status of ["pendente", "novo"]) {
+    const qPendentes = query(ref(db, "pedidos"), orderByChild("status"), equalTo(status));
+    cancelarEscutas.push(onValue(qPendentes, (snap) => {
+      reconciliarPedidos(transformarSnapshot(snap), false);
+    }, (error) => aviso("Erro ao recuperar pedidos pendentes: " + error.message)));
+  }
+
+  const qImpressaoEmAndamento = query(
+    ref(db, "pedidos"),
+    orderByChild("impressaoControle/state"),
+    equalTo(PRINT_STATE.processing)
+  );
+  cancelarEscutas.push(onValue(qImpressaoEmAndamento, (snap) => {
+    void recuperarImpressaoInterrompida(snap);
+  }, (error) => aviso("Erro ao reconciliar estados de impressão: " + error.message)));
+
+  const qImpressaoLegadaEmAndamento = query(ref(db, "pedidos"), orderByChild("impressaoEstado"), equalTo("enviando"));
+  cancelarEscutas.push(onValue(qImpressaoLegadaEmAndamento, (snap) => {
+    const records = transformarSnapshot(snap);
+    reconciliarPedidos(records, false);
+    for (const order of records) {
+      void migrarImpressaoLegadaIncerta(order.id).catch(() => {
+        aviso("Não foi possível reconciliar uma impressão antiga; nenhum reenvio automático será feito.");
+      });
+    }
+  }, (error) => aviso("Erro ao reconciliar estados antigos de impressão: " + error.message)));
 }
 
 function dadosDemoLocais() {
@@ -1035,6 +1469,10 @@ function abrirPainel(usuarioRotulo, demo = false) {
   }
   estado.demoAtivo = Boolean(demo && MODO_DEMO);
   estado.pedidosMapa.clear();
+  estado.financeiroMapa.clear();
+  estado.financeiroCompleto = false;
+  estado.erroFinanceiro = null;
+  estado.menorCursorCarregado = null;
   $("#login").classList.add("escondido");
   $("#app").classList.remove("escondido");
   $("#badge-demo").classList.toggle("escondido", !estado.demoAtivo);
@@ -1051,12 +1489,17 @@ function abrirPainel(usuarioRotulo, demo = false) {
 }
 
 function fecharPainel() {
-  cancelarEscuta?.();
-  cancelarEscuta = null;
-  cancelarConexao?.();
-  cancelarConexao = null;
+  cancelarEscutas.forEach((unsubscribe) => unsubscribe());
+  cancelarEscutas = [];
+  for (const unsubscribe of estado.pageListeners.values()) unsubscribe();
+  estado.pageListeners.clear();
+  limparAssinaturasFinanceiras();
+  estado.geracaoFinanceiro++;
+  cleanPanelCaches(localStorage);
   estado.demoAtivo = false;
   estado.pedidosMapa.clear();
+  estado.financeiroMapa.clear();
+  filaImpressao.clear();
   $("#lista").innerHTML = "";
   $("#login").classList.remove("escondido");
   $("#app").classList.add("escondido");
@@ -1098,7 +1541,11 @@ $("#seg-status").addEventListener("click", (e) => {
   render();
 });
 
-$("#periodo").addEventListener("change", (e) => { estado.periodo = e.target.value; render(); });
+$("#periodo").addEventListener("change", (e) => {
+  estado.periodo = e.target.value;
+  render();
+  void carregarFinanceiro();
+});
 $("#filtro-pgto").addEventListener("change", (e) => { estado.pgto = e.target.value; render(); });
 $("#btn-mais-hist").addEventListener("click", carregarMaisAntigos);
 
@@ -1127,7 +1574,7 @@ $("#lista").addEventListener("click", async (e) => {
   const acao = b.dataset.a;
 
   if (acao === "reimprimir") {
-    await executarImpressaoPedido(id, { manual: true, forcar: true });
+    await executarImpressaoPedido(id, { manual: true });
     return;
   }
 
@@ -1136,18 +1583,44 @@ $("#lista").addEventListener("click", async (e) => {
 
   if (acao === "confirmar") {
     if (estado.demoAtivo) { p.status = "confirmado"; p.confirmadoEm = Date.now(); render(); return; }
-    await update(ref(db, `pedidos/${id}`), { status: "confirmado", confirmadoEm: serverTimestamp() }).catch((err) => aviso(err.message));
+    try {
+      await update(ref(db, `pedidos/${id}`), {
+        status: "confirmado",
+        confirmadoEm: serverTimestamp(),
+        statusAtualizadoEm: Date.now(),
+        statusAtualizadoPor: auth.currentUser?.uid || ""
+      });
+    } catch (error) {
+      aviso("Não foi possível confirmar o pedido: " + error.message);
+    }
   } else if (acao === "concluir") {
-    if (estado.demoAtivo) { p.status = "concluido"; p.concluidoEm = Date.now(); p.pagamentoRecebido = true; render(); return; }
-    await update(ref(db, `pedidos/${id}`), {
-      status: "concluido",
-      concluidoEm: serverTimestamp(),
-      pagamentoRecebido: true,
-      pagoEm: serverTimestamp()
-    }).catch((err) => aviso(err.message));
+    if (estado.demoAtivo) { p.status = "concluido"; p.concluidoEm = Date.now(); render(); return; }
+    try {
+      await update(ref(db, `pedidos/${id}`), {
+        status: "concluido",
+        concluidoEm: serverTimestamp(),
+        statusAtualizadoEm: Date.now(),
+        statusAtualizadoPor: auth.currentUser?.uid || ""
+      });
+    } catch (error) {
+      aviso("Não foi possível concluir o pedido: " + error.message);
+    }
   } else if (acao === "marcar-pago") {
     if (estado.demoAtivo) { p.pagamentoRecebido = true; render(); return; }
-    await update(ref(db, `pedidos/${id}`), { pagamentoRecebido: true, pagoEm: serverTimestamp() }).catch((err) => aviso(err.message));
+    const actorUid = auth.currentUser?.uid;
+    if (!actorUid) {
+      aviso("A sessão administrativa expirou. Entre novamente antes de confirmar o pagamento.");
+      return;
+    }
+    const paidAt = Date.now();
+    try {
+      const result = await runTransaction(ref(db, `pedidos/${id}`), (current) => {
+        return markOrderPaymentReceived(current, actorUid, paidAt);
+      }, { applyLocally: false });
+      if (!result.committed) aviso("O pagamento já foi confirmado ou o pedido não existe.");
+    } catch (error) {
+      aviso("Não foi possível registrar o pagamento no Firebase: " + error.message);
+    }
   }
 });
 
@@ -1155,9 +1628,11 @@ $("#btn-teste-imp").addEventListener("click", async () => {
   const pedidoTeste = {
     id: "TESTE-IMP", codigo: "TESTE", cliente: "Teste de Impressora", telefone: "(74) 99999-9999",
     tipoEntrega: "retirada", formaPagamento: "Pix", subtotal: 10, taxaEntrega: 0, total: 10,
-    itens: [{ nome: "Pastel Teste", quantidade: 1, preco: 10 }], criadoEm: Date.now()
+    itens: [{ nome: "Pastel Teste", quantidade: 1, preco: 10 }],
+    observacoes: "Teste de acentuação: pão, café, açaí, São João.",
+    criadoEm: Date.now()
   };
-  const res = await enviarViaCanal(pedidoTeste, true);
+  const res = await enviarViaCanal(pedidoTeste, true, { allowPortSelection: true });
   aviso(res.detalhe);
 });
 

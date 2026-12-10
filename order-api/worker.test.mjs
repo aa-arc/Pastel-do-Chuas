@@ -302,7 +302,7 @@ test("regras reservam admin para entrada do próprio UID e escopam token de grav
   assert.equal(rules.admins.$uid[".write"], false);
   assert.match(rules.pedidos[".read"], /admins/);
   assert.match(rules.pedidos[".write"], /admins/);
-  assert.deepEqual(rules.pedidos[".indexOn"], ["criadoEm"]);
+  assert.deepEqual(rules.pedidos[".indexOn"], ["criadoEm", "status", "impressaoControle/state", "impressaoEstado"]);
   assert.match(rules.pedidos.$pedidoId[".read"], /auth.token.orderId === \$pedidoId/);
   assert.match(rules.pedidos.$pedidoId[".write"], /!data.exists\(\) && newData.exists\(\)/);
   assert.match(panel, /const MODO_DEMO = false;/);

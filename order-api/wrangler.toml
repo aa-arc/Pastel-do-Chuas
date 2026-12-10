@@ -4,7 +4,7 @@ compatibility_date = "2026-12-09"
 workers_dev = true
 
 [vars]
-ALLOWED_ORIGINS = ""
+ALLOWED_ORIGINS = "https://aa-arc.github.io"
 
 [[ratelimits]]
 name = "ORDER_IP_LIMITER"

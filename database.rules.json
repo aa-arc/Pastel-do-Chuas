@@ -12,7 +12,7 @@
     "pedidos": {
       ".read": "auth != null && auth.uid !== 'order-api' && root.child('admins').child(auth.uid).val() === true",
       ".write": "auth != null && auth.uid !== 'order-api' && root.child('admins').child(auth.uid).val() === true",
-      ".indexOn": ["criadoEm"],
+      ".indexOn": ["criadoEm", "status", "impressaoControle/state", "impressaoEstado"],
       "$pedidoId": {
         ".read": "auth != null && auth.uid === 'order-api' && auth.token.orderWriter === true && auth.token.orderId === $pedidoId",
         ".write": "auth != null && auth.uid === 'order-api' && auth.token.orderWriter === true && auth.token.orderId === $pedidoId && !data.exists() && newData.exists()"
