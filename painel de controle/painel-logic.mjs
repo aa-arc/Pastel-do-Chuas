@@ -107,10 +107,12 @@ export function buildTomateEscPosReceipt(lines, {
 }
 
 function printAttempts(control) {
-  if (Array.isArray(control?.attempts)) return control.attempts;
-  return control?.attempts && typeof control.attempts === "object"
+  const attempts = Array.isArray(control?.attempts)
+    ? control.attempts
+    : control?.attempts && typeof control.attempts === "object"
     ? Object.values(control.attempts)
     : [];
+  return attempts.filter((attempt) => attempt && typeof attempt === "object");
 }
 
 export function normalizeOrderStatus(status) {

@@ -99,6 +99,37 @@ test("an indeterminate print is never automatically retried", () => {
   assert.equal(claim(unknown, "device-b"), null);
 });
 
+test("null entries in persisted print attempts are ignored without allowing duplicate automatic prints", () => {
+  const confirmed = {
+    state: PRINT_STATE.pending,
+    attempts: [null, { id: "confirmed-attempt", state: PRINT_STATE.confirmed, manual: false }]
+  };
+  assert.equal(shouldQueueAutomaticPrint({ status: "pendente", impressaoControle: confirmed }), false);
+  assert.equal(claim(confirmed, "device-b"), null);
+
+  const processing = {
+    state: PRINT_STATE.processing,
+    activeAttemptId: "active-attempt",
+    attempts: [null, { id: "active-attempt", state: PRINT_STATE.processing, manual: true }]
+  };
+  const finished = finishPrintState(
+    processing,
+    "active-attempt",
+    PRINT_STATE.indeterminate,
+    "Browser print result requires confirmation.",
+    { now: 5000 }
+  );
+  assert.equal(finished.state, PRINT_STATE.indeterminate);
+  assert.deepEqual(finished.attempts, [{
+    id: "active-attempt",
+    state: PRINT_STATE.indeterminate,
+    manual: true,
+    detail: "Browser print result requires confirmation.",
+    finishedAt: 5000
+  }]);
+  assert.equal(shouldQueueAutomaticPrint({ status: "pendente", impressaoControle: finished }), false);
+});
+
 test("manual reprint records the actor and requires the caller to choose manual mode", () => {
   const unknown = { state: PRINT_STATE.indeterminate, attempts: [] };
   assert.equal(claim(unknown, "device-a"), null);

@@ -700,9 +700,12 @@ function novoIdTentativaImpressao() {
 }
 
 async function gravarEstadoLegadoImpressao(id, control) {
+  if (!control || typeof control !== "object") {
+    throw new Error("O controle de impressão não retornou um estado válido.");
+  }
   const existing = estado.pedidosMapa.get(id);
   const wasPrinted = existing?.impresso === true
-    || Object.values(control.attempts || {}).some((attempt) => attempt.state === PRINT_STATE.confirmed);
+    || Object.values(control.attempts || {}).some((attempt) => attempt?.state === PRINT_STATE.confirmed);
   const patch = {
     impressaoEstado: IMPRESSAO_LEGADO[control.state],
     impressaoDetalhe: control.detail || "",
@@ -722,6 +725,7 @@ async function marcarImpressaoIndeterminadaSeExpirada(id) {
   );
   if (!result.committed) return false;
   const control = result.snapshot.val();
+  if (!control || typeof control !== "object") return false;
   const pedido = estado.pedidosMapa.get(id);
   if (pedido) {
     pedido.impressaoControle = control;
@@ -763,6 +767,7 @@ async function migrarImpressaoLegadaIncerta(id) {
   );
   if (!result.committed) return;
   const control = result.snapshot.val();
+  if (!control || typeof control !== "object") return;
   pedido.impressaoControle = control;
   pedido.impressaoEstado = IMPRESSAO_LEGADO[control.state];
   pedido.impressaoDetalhe = control.detail;
@@ -794,6 +799,7 @@ async function adquirirImpressao(id, manual) {
   );
   if (!result.committed) return null;
   const control = result.snapshot.val();
+  if (!control || typeof control !== "object") return null;
   pedido.impressaoControle = control;
   pedido.impressaoEstado = IMPRESSAO_LEGADO[PRINT_STATE.processing];
   pedido.impressaoDetalhe = manual ? "Reimpressão manual em processamento." : "Impressão em processamento.";
@@ -817,6 +823,9 @@ async function concluirTentativaImpressao(id, attemptId, result) {
     throw new Error("O resultado da tentativa não pôde ser confirmado no Firebase; não tente imprimir novamente automaticamente.");
   }
   const control = transaction.snapshot.val();
+  if (!control || typeof control !== "object") {
+    throw new Error("O controle de impressão não retornou um estado válido; não tente imprimir novamente automaticamente.");
+  }
   const pedido = estado.pedidosMapa.get(id);
   if (pedido) {
     pedido.impressaoControle = control;
