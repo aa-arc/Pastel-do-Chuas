@@ -20,7 +20,9 @@ import {
   paymentIsReceived,
   pendingOrdersOutsidePeriod,
   periodBounds,
+  requestBrowserPrint,
   shouldQueueAutomaticPrint,
+  subscribeOrderChanges,
   timestampForOrder
 } from "./painel-logic.mjs";
 
@@ -30,6 +32,76 @@ const claim = (current, deviceId, options = {}) => claimPrintState(current, {
   deviceId,
   manual: options.manual || false,
   now: options.now || 1000
+});
+
+test("live listeners deliver initial orders silently and merge new and reconnected orders by Firebase key", async () => {
+  const listeners = new Map();
+  const listen = (event) => (_query, callback) => {
+    listeners.set(event, callback);
+    return () => listeners.delete(event);
+  };
+  const sdk = {
+    onChildAdded: listen("added"),
+    onChildChanged: listen("changed"),
+    onValue(_query, callback, _error, options) {
+      assert.equal(options.onlyOnce, true);
+      return listen("ready")(_query, callback);
+    }
+  };
+  const orders = new Map();
+  const deliveries = [];
+  const stop = subscribeOrderChanges("pedidos_teste", sdk, (records, alert) => {
+    mergeOrdersById(orders, records);
+    deliveries.push({ ids: records.map(({ id }) => id), alert });
+  });
+  const emit = (event, key, data) => listeners.get(event)({ key, val: () => data });
+  emit("added", "historico", { total: 20, status: "concluido" });
+  listeners.get("ready")();
+  await Promise.resolve();
+  emit("added", "novo", { id: "id-desatualizado", total: 33, status: "pendente" });
+  emit("changed", "novo", { total: 33, status: "pendente" });
+  await Promise.resolve();
+  // The SDK resumes the subscription, replaying an update and delivering an order missed offline.
+  emit("changed", "novo", { total: 33, status: "confirmado", pagamentoRecebido: true });
+  emit("added", "offline", { total: 9, status: "pendente" });
+  await Promise.resolve();
+  assert.deepEqual(deliveries, [
+    { ids: ["historico"], alert: false },
+    { ids: ["novo"], alert: true },
+    { ids: ["novo", "offline"], alert: true }
+  ]);
+  assert.equal(orders.get("novo").status, "confirmado");
+  assert.equal(financialSummary([...orders.values()]).totalCents, 6200);
+  assert.equal(financialSummary([...orders.values()]).receivedCents, 3300);
+  emit("added", "apos-sair", { total: 100 });
+  stop();
+  await Promise.resolve();
+  assert.equal(orders.size, 3);
+  assert.equal(listeners.size, 0);
+});
+
+test("Chrome returning undefined records a request and a failed manual reprint cannot trigger an automatic duplicate", () => {
+  let requests = 0;
+  const browser = { print() { requests++; } };
+  const processing = claim(null, "device-a");
+  const result = requestBrowserPrint(browser);
+  assert.equal(result.estado, PRINT_STATE.forwarded);
+  assert.match(result.detalhe, /saída física/);
+  const stored = finishPrintState(processing, processing.activeAttemptId, result.estado, result.detalhe);
+  const reloaded = JSON.parse(JSON.stringify(stored));
+  assert.equal(shouldQueueAutomaticPrint({ status: "pendente", impressaoControle: reloaded }), false);
+  assert.equal(claim(reloaded, "device-b"), null);
+  const manual = claim(reloaded, "device-b", { manual: true });
+  assert.ok(manual);
+  const failed = finishPrintState(manual, manual.activeAttemptId, PRINT_STATE.failed, "Canal indisponível.");
+  assert.equal(claim(failed, "device-a"), null);
+  assert.equal(shouldQueueAutomaticPrint({ status: "pendente", impressaoControle: failed }), false);
+  assert.equal(requests, 1);
+});
+
+test("browser print distinguishes an unavailable function from an interrupted request", () => {
+  assert.equal(requestBrowserPrint({}).estado, PRINT_STATE.failed);
+  assert.equal(requestBrowserPrint({ print() { throw new Error(); } }).estado, PRINT_STATE.indeterminate);
 });
 
 test("homologation panel uses pedidos_teste while the commercial host stays on pedidos", () => {

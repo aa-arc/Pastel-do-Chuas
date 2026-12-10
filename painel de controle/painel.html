@@ -355,16 +355,16 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import {
-  getDatabase, ref, onValue, update, serverTimestamp, runTransaction,
+  getDatabase, ref, onValue, onChildAdded, onChildChanged, update, serverTimestamp, runTransaction,
   query, orderByChild, limitToFirst, limitToLast, endBefore, startAfter, startAt, endAt, equalTo, get
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-database.js";
 import {
   PRINT_STATE, buildTomateEscPosReceipt, claimPrintState, cleanPanelCaches, compareOrdersNewestFirst,
   effectivePrintState, financialSummary, finishPrintState, historyCursorFromPage,
   markOrderPaymentReceived, markStalePrintIndeterminate,
-  mergeOrdersById, normalizeOrderStatus, orderIsWithinPeriod, paymentIsReceived,
+  mergeOrdersById, normalizeOrderStatus, orderIsWithinPeriod, paymentIsReceived, requestBrowserPrint,
   ordersPathForHostname, pendingOrdersOutsidePeriod, periodBounds,
-  shouldQueueAutomaticPrint, timestampForOrder
+  shouldQueueAutomaticPrint, subscribeOrderChanges, timestampForOrder
 } from "./painel-logic.mjs";
 
 const MODO_DEMO = false;
@@ -499,14 +499,15 @@ const pref = {
   gravar: (k, v) => { try { localStorage.setItem("chuas." + k, JSON.stringify(v)); } catch {} }
 };
 
+const formatoBahia = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: "America/Bahia",
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit",
+  weekday: "short", hour12: false
+});
+
 function bahiaParts(ms = Date.now()) {
-  const d = new Date(ms);
-  const parts = new Intl.DateTimeFormat("pt-BR", {
-    timeZone: "America/Bahia",
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-    weekday: "short", hour12: false
-  }).formatToParts(d);
+  const parts = formatoBahia.formatToParts(new Date(ms));
   const map = Object.fromEntries(parts.filter((p) => p.type !== "literal").map((p) => [p.type, p.value]));
   return {
     ano: Number(map.year),
@@ -571,11 +572,10 @@ const estado = {
 cleanPanelCaches(localStorage);
 const filaImpressao = new Set();
 const vistosAlertas = new Set();
-let cancelarEscutas = [], primeiraCarga = true, processandoFila = false;
+let cancelarEscutas = [], processandoFila = false;
 let ctxAudio = null, timerAviso = null, portaSerial = null;
 let somAtivo = pref.ler("som", true);
 let volumeSom = pref.ler("volume", 80);
-let reconexaoInicializada = false;
 
 function aviso(msg) {
   const el = $("#aviso");
@@ -679,7 +679,7 @@ function montarTextoComanda(p, reimpressao = false) {
   const trocoLinha = p.troco ? `<p>Troco p/: ${dinheiro(p.troco)}</p>` : "";
   return `<h1>${esc(NOME_LOJA)}</h1>
 <p class="c">PEDIDO #${numero(p)} ${reimpressao ? "[REIMPRESSÃO]" : ""}</p>
-<p class="c">${dataHoraBahia(p.criadoEm)}</p><hr>
+<p class="c">${dataHoraBahia(timestampForOrder(p))}</p><hr>
 <p>Cliente: ${esc(p.cliente || "-")}</p>
 <p>Tel: ${esc(p.telefone || "-")}</p>
 <p>${modalidade(p)}${ehEntrega(p) && p.endereco ? ": " + esc(p.endereco) : ""}</p>
@@ -696,7 +696,7 @@ function textoPuroComanda(p, reimpressao = false) {
   const linhas = [
     NOME_LOJA.toUpperCase(),
     `PEDIDO #${numero(p)}${reimpressao ? " (REIMPRESSAO)" : ""}`,
-    dataHoraBahia(p.criadoEm),
+    dataHoraBahia(timestampForOrder(p)),
     "--------------------------------",
     `Cliente: ${p.cliente || "-"}`,
     `Tel: ${p.telefone || "-"}`,
@@ -722,7 +722,7 @@ function linhasEscPosComanda(p, reimpressao = false) {
   const linhas = [
     { text: NOME_LOJA.toUpperCase(), align: "center", bold: true },
     { text: `PEDIDO #${numero(p)}${reimpressao ? " (REIMPRESSAO)" : ""}`, align: "center", bold: true },
-    { text: dataHoraBahia(p.criadoEm), align: "center" },
+    { text: dataHoraBahia(timestampForOrder(p)), align: "center" },
     { text: "--------------------------------" },
     { text: `Cliente: ${p.cliente || "-"}` },
     { text: `Tel: ${p.telefone || "-"}` },
@@ -782,7 +782,7 @@ async function gravarEstadoLegadoImpressao(id, control) {
 async function marcarImpressaoIndeterminadaSeExpirada(id) {
   const result = await runTransaction(
     pedidosRef(`${id}/impressaoControle`),
-    (current) => markStalePrintIndeterminate(current, Date.now(), IMPRESSAO_TIMEOUT_MS),
+    (current) => markStalePrintIndeterminate(current, Date.now(), IMPRESSAO_TIMEOUT_MS) ?? undefined,
     { applyLocally: false }
   );
   if (!result.committed) return false;
@@ -845,7 +845,7 @@ async function adquirirImpressao(id, manual) {
   const result = await runTransaction(
     pedidosRef(`${id}/impressaoControle`),
     (current) => {
-      const state = current ?? {
+      const state = current ?? pedido.impressaoControle ?? {
         state: effectivePrintState(pedido),
         attempts: []
       };
@@ -855,7 +855,7 @@ async function adquirirImpressao(id, manual) {
         deviceId: DEVICE_ID,
         manual,
         now: Date.now()
-      });
+      }) ?? undefined;
     },
     { applyLocally: false }
   );
@@ -878,7 +878,7 @@ async function concluirTentativaImpressao(id, attemptId, result) {
       actorUid: user?.uid,
       deviceId: DEVICE_ID,
       now: Date.now()
-    }),
+    }) ?? undefined,
     { applyLocally: false }
   );
   if (!transaction.committed) {
@@ -975,10 +975,10 @@ async function enviarViaCanal(p, reimpressao, { allowPortSelection = false } = {
     }
   }
 
-  /* Padrão: manual via janela de impressão do navegador */
   $("#comanda").innerHTML = montarTextoComanda(p, reimpressao);
-  window.print();
-  return { estado: PRINT_STATE.indeterminate, detalhe: "Diálogo acionado; confirme a saída física antes de uma nova tentativa." };
+  const resultado = requestBrowserPrint(window);
+  $("#status-imp").textContent = resultado.detalhe;
+  return resultado;
 }
 
 async function executarImpressaoPedido(id, { manual = false } = {}) {
@@ -1025,35 +1025,7 @@ async function executarImpressaoPedido(id, { manual = false } = {}) {
 }
 
 function enfileirarAutomatico(id) {
-  const p = estado.pedidosMapa.get(id);
-  if (!p || !shouldQueueAutomaticPrint(p)) return;
-  filaImpressao.add(id);
-  void (async () => {
-    try {
-      if (!p.impressaoControle) {
-        const initialState = effectivePrintState(p);
-        const result = await runTransaction(
-          pedidosRef(`${id}/impressaoControle`),
-          (current) => current ? undefined : {
-            state: initialState,
-            activeAttemptId: null,
-            updatedAt: Date.now(),
-            updatedBy: auth.currentUser?.uid || "",
-            deviceId: DEVICE_ID,
-            detail: "Aguardando processamento da fila automática.",
-            attempts: []
-          },
-          { applyLocally: false }
-        );
-        const stored = result.snapshot.val();
-        if (stored) p.impressaoControle = stored;
-      }
-      await processarFilaImpressao();
-    } catch {
-      filaImpressao.delete(id);
-      aviso("Não foi possível registrar a fila de impressão no Firebase. Nenhum envio foi iniciado.");
-    }
-  })();
+  if (shouldQueueAutomaticPrint(estado.pedidosMapa.get(id))) filaImpressao.add(id);
 }
 
 async function processarFilaImpressao() {
@@ -1062,16 +1034,21 @@ async function processarFilaImpressao() {
   try {
     while (filaImpressao.size && $("#auto").checked && estado.conectado) {
       const id = filaImpressao.values().next().value;
-      const result = await executarImpressaoPedido(id);
-      if (result !== "indeterminado" || estado.pedidosMapa.get(id)?.impressaoControle?.state !== PRINT_STATE.processing) {
-        filaImpressao.delete(id);
-      }
-      if (result === "indeterminado" || result === "erro") filaImpressao.delete(id);
+      filaImpressao.delete(id);
+      if (!shouldQueueAutomaticPrint(estado.pedidosMapa.get(id))) continue;
+      await executarImpressaoPedido(id);
+      filaImpressao.delete(id);
       await new Promise((resolve) => setTimeout(resolve, 300));
     }
   } finally {
     processandoFila = false;
   }
+}
+
+function retomarFilaImpressao() {
+  if (!$("#auto").checked) return;
+  for (const id of estado.pedidosMapa.keys()) enfileirarAutomatico(id);
+  void processarFilaImpressao();
 }
 
 /* Pedidos, histórico e métricas */
@@ -1188,7 +1165,7 @@ function cartaoPedido(p) {
   <div class="pedido-topo">
     <div class="pedido-id">
       <strong>#${numero(p)} · ${esc(p.cliente || "Cliente")}</strong>
-      <span>${dataHoraBahia(p.criadoEm)}</span>
+      <span>${dataHoraBahia(timestampForOrder(p))}</span>
     </div>
     <div class="tags">
       <span class="tag ${st}">${st.charAt(0).toUpperCase() + st.slice(1)}</span>
@@ -1303,8 +1280,9 @@ function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
     if ($("#auto").checked && estado.conectado) enfileirarAutomatico(reg.id);
   }
 
+  const bounds = periodBounds(estado.periodo);
   mergeOrdersById(estado.financeiroMapa, novosRegistros.filter((order) =>
-    orderIsWithinPeriod(order, periodBounds(estado.periodo))
+    orderIsWithinPeriod(order, bounds)
   ));
   atualizarMeses();
   render();
@@ -1312,6 +1290,7 @@ function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
   if (novosPendentesDetectados > 0 && somAtivo) {
     tocarAlerta();
   }
+  void processarFilaImpressao();
 }
 
 async function carregarMaisAntigos() {
@@ -1464,24 +1443,6 @@ async function carregarFinanceiro() {
   }
 }
 
-async function reconciliarOperacionaisPendentes() {
-  if (estado.demoAtivo || !estado.conectado) return;
-  try {
-    const statusQueries = ["pendente", "novo"].map((status) =>
-      get(query(pedidosRef(), orderByChild("status"), equalTo(status)))
-    );
-    const snapshots = await Promise.all(statusQueries);
-    if (!estado.conectado) return;
-    const records = snapshots.flatMap(transformarSnapshot);
-    reconciliarPedidos(records, false);
-    for (const order of records) {
-      if (shouldQueueAutomaticPrint(order) && $("#auto").checked) enfileirarAutomatico(order.id);
-    }
-  } catch (error) {
-    aviso("Falha ao recuperar pedidos operacionais pendentes; tente novamente após a reconexão.");
-  }
-}
-
 async function recuperarImpressaoInterrompida(snapshot) {
   const records = transformarSnapshot(snapshot);
   reconciliarPedidos(records, false);
@@ -1503,10 +1464,8 @@ function iniciarEscutaTempoReal() {
   cancelarEscutas = [];
   for (const unsubscribe of estado.pageListeners.values()) unsubscribe();
   estado.pageListeners.clear();
-  primeiraCarga = true;
   estado.maisAntigosDisponiveis = true;
   estado.menorCursorCarregado = null;
-  reconexaoInicializada = false;
 
   cancelarEscutas.push(onValue(ref(db, ".info/connected"), (snap) => {
     const estavaConectado = estado.conectado;
@@ -1515,65 +1474,62 @@ function iniciarEscutaTempoReal() {
     pill.textContent = estado.conectado ? "Online" : "Offline";
     pill.className = `pill ${estado.conectado ? "on" : "off"}`;
     if (!estado.conectado) {
-      reconexaoInicializada = false;
       estado.financeiroCompleto = false;
       render();
       return;
     }
-    if (!estavaConectado || !reconexaoInicializada) {
-      reconexaoInicializada = true;
-      void reconciliarOperacionaisPendentes();
+    if (!estavaConectado) {
+      // O SDK mantém as assinaturas e recupera as mudanças na reconexão.
       void carregarFinanceiro();
-      if ($("#auto").checked) {
-        for (const order of estado.pedidosMapa.values()) enfileirarAutomatico(order.id);
-      }
+      retomarFilaImpressao();
     }
   }));
 
-  const qRecentes = query(pedidosRef(), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
-  cancelarEscutas.push(onValue(qRecentes, (snap) => {
-    try {
-      const itens = transformarSnapshot(snap);
-      traceDiagnosticListenerSuccess("recent-orders", itens);
-      if (itens.length) {
-        const candidate = historyCursorFromPage(itens);
-        const current = estado.menorCursorCarregado;
-        const candidateEarlier = !current
-          || (candidate.value === null && current.value !== null)
-          || (candidate.value !== null && current.value !== null
-            && (Number(candidate.value) < Number(current.value)
-              || (Number(candidate.value) === Number(current.value) && candidate.key < current.key)));
-        if (candidateEarlier) estado.menorCursorCarregado = candidate;
-        if (primeiraCarga) estado.maisAntigosDisponiveis = itens.length === TAMANHO_PAGINA;
+  function trackHistoryCursor(itens) {
+    const candidate = historyCursorFromPage(itens);
+    if (!candidate) return;
+    const current = estado.menorCursorCarregado;
+    const candidateEarlier = !current
+      || (candidate.value === null && current.value !== null)
+      || (candidate.value !== null && current.value !== null
+        && (Number(candidate.value) < Number(current.value)
+          || (Number(candidate.value) === Number(current.value) && candidate.key < current.key)));
+    if (candidateEarlier) estado.menorCursorCarregado = candidate;
+  }
+
+  function assinarPedidos(q, listener, onInitial) {
+    cancelarEscutas.push(subscribeOrderChanges(
+      q, { onChildAdded, onChildChanged, onValue },
+      (itens, dispararAlerta) => {
+        try {
+          if (listener === "recent-orders" && dispararAlerta) {
+            for (const item of itens) trackHistoryCursor([item]);
+          }
+          traceDiagnosticListenerSuccess(listener, itens);
+          reconciliarPedidos(itens, dispararAlerta);
+        } catch (error) {
+          traceDiagnosticProcessingFailure(listener, error);
+          throw error;
+        }
+      },
+      onInitial,
+      (error) => {
+        traceDiagnosticListenerFailure(listener, error);
+        aviso("Erro na escuta de pedidos: " + error.message);
       }
-      const dispararAlerta = !primeiraCarga;
-      primeiraCarga = false;
-      reconciliarPedidos(itens, dispararAlerta);
-    } catch (error) {
-      traceDiagnosticProcessingFailure("recent-orders", error);
-      throw error;
-    }
-  }, (e) => {
-    traceDiagnosticListenerFailure("recent-orders", e);
-    aviso("Erro na escuta de pedidos: " + e.message);
-  }));
+    ));
+  }
+
+  const qRecentes = query(pedidosRef(), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
+  assinarPedidos(qRecentes, "recent-orders", (snapshot) => {
+    trackHistoryCursor(transformarSnapshot(snapshot));
+    estado.maisAntigosDisponiveis = snapshot.size === TAMANHO_PAGINA;
+    render();
+  });
 
   for (const status of ["pendente", "novo"]) {
     const qPendentes = query(pedidosRef(), orderByChild("status"), equalTo(status));
-    cancelarEscutas.push(onValue(qPendentes, (snap) => {
-      const listener = `status-${status}`;
-      try {
-        const records = transformarSnapshot(snap);
-        traceDiagnosticListenerSuccess(listener, records);
-        reconciliarPedidos(records, false);
-      } catch (error) {
-        traceDiagnosticProcessingFailure(listener, error);
-        throw error;
-      }
-    }, (error) => {
-      traceDiagnosticListenerFailure(`status-${status}`, error);
-      aviso("Erro ao recuperar pedidos pendentes: " + error.message);
-    }));
+    assinarPedidos(qPendentes, `status-${status}`);
   }
 
   const qImpressaoEmAndamento = query(
@@ -1662,6 +1618,7 @@ function fecharPainel() {
   estado.geracaoFinanceiro++;
   cleanPanelCaches(localStorage);
   estado.demoAtivo = false;
+  estado.conectado = false;
   estado.pedidosMapa.clear();
   estado.financeiroMapa.clear();
   filaImpressao.clear();
@@ -1827,7 +1784,7 @@ $("#auto").checked = pref.ler("auto", false);
 ["#perfil", "#largura", "#bobina-custom", "#largura-util", "#margem-mm", "#canal-imp", "#destino-imp", "#auto"].forEach((s) => {
   $(s).addEventListener("change", () => {
     aplicarConfigImpressao();
-    if ($("#auto").checked) processarFilaImpressao();
+    retomarFilaImpressao();
   });
 });
 

@@ -115,6 +115,30 @@ function printAttempts(control) {
   return attempts.filter((attempt) => attempt && typeof attempt === "object");
 }
 
+function hasPossiblePrint(attempts) {
+  return attempts.some(({ state }) =>
+    state === PRINT_STATE.forwarded || state === PRINT_STATE.confirmed || state === PRINT_STATE.indeterminate
+  );
+}
+
+export function requestBrowserPrint(browser) {
+  if (typeof browser.print !== "function") {
+    return { estado: PRINT_STATE.failed, detalhe: "Este navegador não disponibiliza a impressão." };
+  }
+  try {
+    browser.print();
+    return {
+      estado: PRINT_STATE.forwarded,
+      detalhe: "Impressão solicitada ao Chrome. A saída física deve ser verificada na impressora."
+    };
+  } catch {
+    return {
+      estado: PRINT_STATE.indeterminate,
+      detalhe: "O navegador interrompeu a solicitação. Verifique a impressora antes de reimprimir."
+    };
+  }
+}
+
 export function normalizeOrderStatus(status) {
   const value = String(status || "pendente").toLowerCase();
   if (value === "novo" || value === "pendente") return "pendente";
@@ -154,7 +178,7 @@ export function claimPrintState(current, {
   if (state === PRINT_STATE.processing) return null;
 
   const attempts = printAttempts(current);
-  if (!manual && attempts.some((attempt) => attempt.state === PRINT_STATE.confirmed)) return null;
+  if (!manual && hasPossiblePrint(attempts)) return null;
   const automaticAttempts = attempts.filter((attempt) => !attempt.manual).length;
   const eligible = state === PRINT_STATE.pending
     || (state === PRINT_STATE.failed && automaticAttempts < 2);
@@ -244,7 +268,7 @@ export function shouldQueueAutomaticPrint(order) {
   const rawStatus = String(order?.status || "").toLowerCase();
   if (rawStatus !== "pendente" && rawStatus !== "novo") return false;
   const attempts = printAttempts(order?.impressaoControle);
-  if (order?.impresso === true || attempts.some((attempt) => attempt.state === PRINT_STATE.confirmed)) return false;
+  if (order?.impresso === true || hasPossiblePrint(attempts)) return false;
   const state = effectivePrintState(order);
   if (state === PRINT_STATE.pending) return true;
   if (state !== PRINT_STATE.failed) return false;
@@ -257,6 +281,43 @@ export function mergeOrdersById(target, records) {
     target.set(record.id, { ...(target.get(record.id) || {}), ...record });
   }
   return target;
+}
+
+// Firebase delivers the initial child events before the first value event.
+// Batch changes from the same delivery and keep the same listeners across reconnects.
+export function subscribeOrderChanges(query, sdk, onOrders, onInitial, onError) {
+  let initial = true;
+  let active = true;
+  let batch = new Map();
+  let alert = false;
+  const receive = (snapshot) => {
+    const order = snapshot.val();
+    if (!active || !order) return;
+    if (!batch.size) {
+      queueMicrotask(() => {
+        if (!active) return;
+        const records = [...batch.values()];
+        const notify = alert;
+        batch = new Map();
+        alert = false;
+        onOrders(records, notify);
+      });
+    }
+    batch.set(snapshot.key, { ...order, id: snapshot.key });
+    if (!initial) alert = true;
+  };
+  const added = sdk.onChildAdded(query, receive, onError);
+  const changed = sdk.onChildChanged(query, receive, onError);
+  const ready = sdk.onValue(query, (snapshot) => {
+    initial = false;
+    onInitial?.(snapshot);
+  }, onError, { onlyOnce: true });
+  return () => {
+    active = false;
+    added();
+    changed();
+    ready();
+  };
 }
 
 export function historyCursorFromPage(records) {
