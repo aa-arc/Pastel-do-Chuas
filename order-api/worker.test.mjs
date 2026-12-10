@@ -57,7 +57,7 @@ function request(body, origin = "https://pastel.example") {
 function firebaseMock(records = new Map(), failWrite = false, expectedTarget = {
   collection: "pedidos",
   writerUid: "order-api"
-}) {
+}, failures = {}) {
   const calls = [];
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(input);
@@ -69,6 +69,7 @@ function firebaseMock(records = new Map(), failWrite = false, expectedTarget = {
       assert.equal(claims.claims.orderWriter, true);
       assert.equal(claims.claims.orderCollection, expectedTarget.collection);
       assert.match(claims.claims.orderId, /^order-test-/);
+      if (failures.authStatus) return new Response(null, { status: failures.authStatus });
       return Response.json({ idToken: "unit-test-id-token" });
     }
     const pathSegments = url.pathname.split("/").filter(Boolean);
@@ -77,6 +78,9 @@ function firebaseMock(records = new Map(), failWrite = false, expectedTarget = {
     const id = decodeURIComponent(url.pathname.split("/").pop().replace(/\.json$/, ""));
     const recordKey = `${collection}/${id}`;
     assert.equal(url.searchParams.get("auth"), "unit-test-id-token");
+    if (init.method === "GET" && failures.readStatus) {
+      return new Response(null, { status: failures.readStatus });
+    }
     if (init.method === "PUT") {
       if (failWrite) throw new Error("network unavailable");
       if (records.has(recordKey)) return new Response(null, { status: 412 });
@@ -248,6 +252,105 @@ test("erro de conexão mantém a mesma chave disponível para nova tentativa", a
   assert.equal(retried.status, 201);
   assert.equal((await retried.json()).pedido.id, "order-test-0001");
   assert.equal(db.records.size, 1);
+});
+
+test("diagnóstico do Worker de teste identifica binding ausente sem registrar dados do pedido", async () => {
+  const testEnv = {
+    ...env,
+    ORDER_ENV: "test",
+    ALLOW_OUTSIDE_BUSINESS_HOURS: "true"
+  };
+  delete testEnv.ORDER_IP_LIMITER;
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args);
+  let response;
+  try {
+    response = await handleOrderRequest(request(draft()), testEnv, firebaseMock().fetchImpl, openClock);
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(response.status, 503);
+  assert.equal(errors.length, 1);
+  assert.deepEqual(errors[0][1], {
+    stage: "rate-limit-bindings",
+    type: "Error",
+    status: null
+  });
+  assert.doesNotMatch(JSON.stringify(errors), /João da Silva|99999-1234|private_key|client_email/);
+});
+
+test("diagnóstico do Worker de teste identifica rejeição pelo Firebase Auth sem expor token", async () => {
+  const testEnv = {
+    ...env,
+    ORDER_ENV: "test",
+    ALLOW_OUTSIDE_BUSINESS_HOURS: "true"
+  };
+  const db = firebaseMock(new Map(), false, {
+    collection: "pedidos_teste",
+    writerUid: "order-api-test"
+  }, { authStatus: 401 });
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args);
+  let response;
+  try {
+    response = await handleOrderRequest(
+      request(draft(), "https://pastel-do-chuas.pages.dev"),
+      { ...testEnv, ALLOWED_ORIGINS: "https://pastel-do-chuas.pages.dev" },
+      db.fetchImpl,
+      openClock
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(response.status, 503);
+  assert.deepEqual(errors[0][1], {
+    stage: "firebase-auth-exchange",
+    type: "Error",
+    status: 401
+  });
+  assert.equal(db.records.size, 0);
+  assert.doesNotMatch(JSON.stringify(errors), /unit-test-id-token|private_key|client_email/);
+});
+
+test("diagnóstico identifica rejeição do Realtime Database e mantém pedidos_teste isolado", async () => {
+  const testEnv = {
+    ...env,
+    ALLOWED_ORIGINS: "https://pastel-do-chuas.pages.dev",
+    ORDER_ENV: "test",
+    ALLOW_OUTSIDE_BUSINESS_HOURS: "true"
+  };
+  const db = firebaseMock(new Map(), false, {
+    collection: "pedidos_teste",
+    writerUid: "order-api-test"
+  }, { readStatus: 401 });
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args);
+  let response;
+  try {
+    response = await handleOrderRequest(
+      request(draft(), "https://pastel-do-chuas.pages.dev"),
+      testEnv,
+      db.fetchImpl,
+      openClock
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(response.status, 503);
+  assert.deepEqual(errors[0][1], {
+    stage: "firebase-order-read",
+    type: "Error",
+    status: 401
+  });
+  assert.ok(db.calls.filter(({ url }) => url.hostname !== "identitytoolkit.googleapis.com")
+    .every(({ url }) => url.pathname.startsWith("/pedidos_teste/")));
+  assert.equal(db.records.size, 0);
 });
 
 test("bloqueia origens não autorizadas antes de consultar o Firebase", async () => {

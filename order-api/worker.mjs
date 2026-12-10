@@ -293,7 +293,8 @@ function orderTargetForEnvironment(env) {
   };
 }
 
-async function createOrderWriterToken(serviceAccount, orderId, target, fetchImpl) {
+async function createOrderWriterToken(serviceAccount, orderId, target, fetchImpl, setDiagnosticStage = () => {}) {
+  setDiagnosticStage("firebase-token-signing");
   const now = Math.floor(Date.now() / 1000);
   const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claims = base64Url(JSON.stringify({
@@ -319,12 +320,18 @@ async function createOrderWriterToken(serviceAccount, orderId, target, fetchImpl
   );
   const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsignedToken));
   const customToken = `${unsignedToken}.${base64Url(new Uint8Array(signature))}`;
+  setDiagnosticStage("firebase-auth-exchange");
   const tokenResponse = await fetchImpl(CUSTOM_AUTH_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token: customToken, returnSecureToken: true })
   });
-  if (!tokenResponse.ok) throw new Error("Falha ao autenticar o endpoint no Firebase Auth.");
+  if (!tokenResponse.ok) {
+    const error = new Error("Falha ao autenticar o endpoint no Firebase Auth.");
+    error.diagnosticStatus = tokenResponse.status;
+    throw error;
+  }
+  setDiagnosticStage("firebase-auth-token-response");
   const token = await tokenResponse.json();
   if (!token.idToken) throw new Error("O Firebase Auth não retornou um token de sessão.");
   return token.idToken;
@@ -414,23 +421,39 @@ function confirmedDuplicate(existing, hash) {
   throw fail("Esse identificador já está associado a outro pedido. Recarregue o cardápio para iniciar outro pedido.", 409);
 }
 
-async function saveIdempotently(order, hash, idToken, target, fetchImpl, now) {
+async function saveIdempotently(order, hash, idToken, target, fetchImpl, now, setDiagnosticStage = () => {}) {
+  setDiagnosticStage("firebase-order-read");
   const existingResponse = await databaseRequest(target.collection, order.id, "GET", idToken, undefined, fetchImpl);
-  if (!existingResponse.ok) throw new Error("Não foi possível verificar a tentativa anterior no Firebase.");
+  if (!existingResponse.ok) {
+    const error = new Error("Não foi possível verificar a tentativa anterior no Firebase.");
+    error.diagnosticStatus = existingResponse.status;
+    throw error;
+  }
+  setDiagnosticStage("firebase-order-read-response");
   const existing = await existingResponse.json();
   if (existing) return confirmedDuplicate(existing, hash);
   if (!target.allowOutsideBusinessHours && !isStoreOpenAt(now)) {
     throw fail("A loja está fechada. Os pedidos são aceitos das 19h30 às 22h30 (horário da Bahia).", 422);
   }
 
+  setDiagnosticStage("firebase-order-write");
   const panelOrder = buildPanelOrder(order, hash, now.getTime());
   const writeResponse = await databaseRequest(target.collection, order.id, "PUT", idToken, panelOrder, fetchImpl);
   if (writeResponse.status === 412) {
+    setDiagnosticStage("firebase-duplicate-read");
     const retryRead = await databaseRequest(target.collection, order.id, "GET", idToken, undefined, fetchImpl);
-    if (!retryRead.ok) throw new Error("Não foi possível verificar a tentativa simultânea no Firebase.");
+    if (!retryRead.ok) {
+      const error = new Error("Não foi possível verificar a tentativa simultânea no Firebase.");
+      error.diagnosticStatus = retryRead.status;
+      throw error;
+    }
     return confirmedDuplicate(await retryRead.json(), hash);
   }
-  if (!writeResponse.ok) throw new Error(`O Firebase recusou a gravação (${writeResponse.status}).`);
+  if (!writeResponse.ok) {
+    const error = new Error(`O Firebase recusou a gravação (${writeResponse.status}).`);
+    error.diagnosticStatus = writeResponse.status;
+    throw error;
+  }
   return { order: panelOrder, duplicate: false };
 }
 
@@ -443,11 +466,14 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
     return response(415, { error: "Envie o pedido em JSON." }, corsHeaders);
   }
 
+  let diagnosticStage = "environment-config";
   try {
     const target = orderTargetForEnvironment(env);
+    diagnosticStage = "rate-limit-bindings";
     if (!env.ORDER_IP_LIMITER?.limit || !env.ORDER_PHONE_LIMITER?.limit) {
       throw new Error("Os limitadores de requisições não foram configurados.");
     }
+    diagnosticStage = "ip-rate-limit";
     const ipLimit = await env.ORDER_IP_LIMITER.limit({
       key: request.headers.get("CF-Connecting-IP") || "unknown"
     });
@@ -456,6 +482,7 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
     }
     const declaredLength = Number(request.headers.get("Content-Length") || 0);
     if (declaredLength > MAX_REQUEST_BYTES) throw fail("Pedido muito grande.");
+    diagnosticStage = "request-body";
     const bodyText = await readLimitedBody(request);
     let input;
     try {
@@ -463,19 +490,25 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
     } catch {
       throw fail("O conteúdo do pedido não é um JSON válido.");
     }
+    diagnosticStage = "request-validation";
     const order = validateOrderPayload(input);
+    diagnosticStage = "phone-rate-limit-hash";
     const phoneKey = await sha256Hex(order.phone.replace(/\D/g, ""));
+    diagnosticStage = "phone-rate-limit";
     const phoneLimit = await env.ORDER_PHONE_LIMITER.limit({ key: phoneKey });
     if (!phoneLimit.success) {
       return response(429, { error: "Muitos pedidos vinculados a este telefone. Aguarde um minuto e tente novamente." }, corsHeaders);
     }
+    diagnosticStage = "firebase-service-account";
     const serviceAccount = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON || "{}");
     if (serviceAccount.project_id !== DATABASE_PROJECT_ID || !serviceAccount.client_email || !serviceAccount.private_key) {
       throw new Error("A credencial do serviço Firebase está ausente ou pertence a outro projeto.");
     }
+    diagnosticStage = "order-idempotency-hash";
     const hash = await requestHash(order);
-    const idToken = await createOrderWriterToken(serviceAccount, order.id, target, fetchImpl);
-    const saved = await saveIdempotently(order, hash, idToken, target, fetchImpl, clock());
+    const setDiagnosticStage = (stage) => { diagnosticStage = stage; };
+    const idToken = await createOrderWriterToken(serviceAccount, order.id, target, fetchImpl, setDiagnosticStage);
+    const saved = await saveIdempotently(order, hash, idToken, target, fetchImpl, clock(), setDiagnosticStage);
     return response(saved.duplicate ? 200 : 201, {
       ok: true,
       duplicate: saved.duplicate,
@@ -483,7 +516,15 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
     }, corsHeaders);
   } catch (error) {
     if (error.status) return response(error.status, { error: error.message }, corsHeaders);
-    console.error("Falha ao registrar pedido:", error.name || "Error");
+    if (env.ORDER_ENV === "test") {
+      console.error("Order API test failure", {
+        stage: diagnosticStage,
+        type: error.name || "Error",
+        status: Number.isInteger(error.diagnosticStatus) ? error.diagnosticStatus : null
+      });
+    } else {
+      console.error("Falha ao registrar pedido:", error.name || "Error");
+    }
     return response(503, {
       error: "Não foi possível confirmar a gravação. Mantenha esta página aberta e tente novamente."
     }, corsHeaders);
