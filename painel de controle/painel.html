@@ -396,6 +396,68 @@ const auth = getAuth(app);
 const db = getDatabase(app);
 const PEDIDOS_PATH = ordersPathForHostname(location.hostname);
 const pedidosRef = (path = "") => ref(db, path ? `${PEDIDOS_PATH}/${path}` : PEDIDOS_PATH);
+const DIAGNOSTIC_ORDER_ID = "chuas-df77bcf3-302f-4c5a-b5fd-57be07fcc771";
+const DIAGNOSTIC_ORDER_CODE = "FCC771";
+
+function isDiagnosticOrder(order) {
+  return order?.id === DIAGNOSTIC_ORDER_ID || order?.codigo === DIAGNOSTIC_ORDER_CODE;
+}
+
+function traceDiagnosticStage(stage, details = {}) {
+  console.info("[FCC771 diagnostic]", {
+    stage,
+    orderId: DIAGNOSTIC_ORDER_ID,
+    orderCode: DIAGNOSTIC_ORDER_CODE,
+    ...details
+  });
+}
+
+function traceDiagnosticOrder(stage, order, details = {}) {
+  if (!isDiagnosticOrder(order)) return;
+  traceDiagnosticStage(stage, {
+    recordId: order.id ?? null,
+    code: order.codigo ?? null,
+    status: order.status ?? null,
+    createdAt: order.criadoEm ?? null,
+    createdAtType: typeof order.criadoEm,
+    ...details
+  });
+}
+
+function traceDiagnosticListenerSuccess(listener, records) {
+  const order = records.find(isDiagnosticOrder);
+  traceDiagnosticStage("firebase-listener-success", {
+    listener,
+    path: PEDIDOS_PATH,
+    recordCount: records.length,
+    targetReceived: Boolean(order)
+  });
+  if (order) traceDiagnosticOrder("firebase-listener-received-order", order, { listener });
+}
+
+function traceDiagnosticListenerFailure(listener, error) {
+  console.error("[FCC771 diagnostic]", {
+    stage: "firebase-listener-failure",
+    orderId: DIAGNOSTIC_ORDER_ID,
+    orderCode: DIAGNOSTIC_ORDER_CODE,
+    listener,
+    path: PEDIDOS_PATH,
+    errorName: error?.name ?? "Error",
+    errorCode: error?.code ?? null,
+    errorMessage: String(error?.message ?? "").slice(0, 200)
+  });
+}
+
+function traceDiagnosticProcessingFailure(stage, error) {
+  console.error("[FCC771 diagnostic]", {
+    stage: "processing-failure",
+    orderId: DIAGNOSTIC_ORDER_ID,
+    orderCode: DIAGNOSTIC_ORDER_CODE,
+    phase: stage,
+    errorName: error?.name ?? "Error",
+    errorMessage: String(error?.message ?? "").slice(0, 200)
+  });
+}
 
 const PERFIS = {
   generico: { nome: "Genérico / ESC-POS", fonte: 12, margem: 3 },
@@ -1024,16 +1086,65 @@ function pedidosNoPeriodo() {
 }
 
 function filtrarPedidos() {
-  return pedidosNoPeriodo().filter(pedidoPassaFiltros);
+  const candidates = pedidosNoPeriodo();
+  const filtered = candidates.filter(pedidoPassaFiltros);
+  const target = [...estado.pedidosMapa.values()].find(isDiagnosticOrder);
+  traceDiagnosticOrder("filter-summary", target || {
+    id: DIAGNOSTIC_ORDER_ID,
+    codigo: DIAGNOSTIC_ORDER_CODE
+  }, {
+    mapContainsOrder: Boolean(target),
+    period: estado.periodo,
+    withinPeriod: candidates.some(isDiagnosticOrder),
+    passesStatusAndPaymentFilters: filtered.some(isDiagnosticOrder)
+  });
+  return filtered;
 }
 
 function pedidoPassaFiltros(p) {
-    const st = normalizarStatusPedido(p.status);
-    if (estado.status !== "todos" && st !== estado.status) return false;
-    const pago = pagamentoRecebido(p);
-    if (estado.pgto === "recebido" && !pago) return false;
-    if (estado.pgto === "pendente_pgto" && pago) return false;
-    return true;
+  const st = normalizarStatusPedido(p.status);
+  if (estado.status !== "todos" && st !== estado.status) {
+    traceDiagnosticOrder("status-payment-filter", p, {
+      normalizedStatus: st,
+      selectedStatus: estado.status,
+      matchesStatus: false,
+      selectedPayment: estado.pgto,
+      passes: false
+    });
+    return false;
+  }
+  const pago = pagamentoRecebido(p);
+  if (estado.pgto === "recebido" && !pago) {
+    traceDiagnosticOrder("status-payment-filter", p, {
+      normalizedStatus: st,
+      selectedStatus: estado.status,
+      matchesStatus: true,
+      paymentReceived: pago,
+      selectedPayment: estado.pgto,
+      passes: false
+    });
+    return false;
+  }
+  if (estado.pgto === "pendente_pgto" && pago) {
+    traceDiagnosticOrder("status-payment-filter", p, {
+      normalizedStatus: st,
+      selectedStatus: estado.status,
+      matchesStatus: true,
+      paymentReceived: pago,
+      selectedPayment: estado.pgto,
+      passes: false
+    });
+    return false;
+  }
+  traceDiagnosticOrder("status-payment-filter", p, {
+    normalizedStatus: st,
+    selectedStatus: estado.status,
+    matchesStatus: true,
+    paymentReceived: pago,
+    selectedPayment: estado.pgto,
+    passes: true
+  });
+  return true;
 }
 
 function pendentesForaDoPeriodo() {
@@ -1152,6 +1263,16 @@ function render() {
   $("#lista").innerHTML = pedidosExibidos.length
     ? `${pendentesFora.length ? `<h2 class="titulo-fila">Pendentes fora do período selecionado (${pendentesFora.length})</h2>` : ""}${visiveis.map(cartaoPedido).join("")}${pendentesFora.map(cartaoPedido).join("")}`
     : '<p class="vazio">Nenhum pedido encontrado para os filtros selecionados.</p>';
+  const target = [...estado.pedidosMapa.values()].find(isDiagnosticOrder);
+  traceDiagnosticOrder("render-result", target || {
+    id: DIAGNOSTIC_ORDER_ID,
+    codigo: DIAGNOSTIC_ORDER_CODE
+  }, {
+    mapContainsOrder: Boolean(target),
+    displayedByFilters: visiveis.some(isDiagnosticOrder),
+    displayedOutsidePeriodAsPending: pendentesFora.some(isDiagnosticOrder),
+    cardInDom: Boolean($("#lista").querySelector(`[data-id="${DIAGNOSTIC_ORDER_ID}"]`))
+  });
 }
 
 function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
@@ -1163,6 +1284,10 @@ function reconciliarPedidos(novosRegistros, tocarAlertaEmNovos) {
     estado.pedidosMapa.set(reg.id, combinado);
 
     const st = normalizarStatusPedido(combinado.status);
+    traceDiagnosticOrder("normalized-and-reconciled", combinado, {
+      normalizedStatus: st,
+      insertedIntoMap: estado.pedidosMapa.has(reg.id)
+    });
     if (!combinado.impressaoControle && combinado.impressaoEstado === "enviando") {
       void migrarImpressaoLegadaIncerta(reg.id).catch(() => {
         aviso("Não foi possível reconciliar uma impressão antiga; nenhum reenvio automático será feito.");
@@ -1232,7 +1357,11 @@ async function carregarMaisAntigos() {
 
 function transformarSnapshot(snapshot) {
   const items = [];
-  snapshot.forEach((child) => items.push({ id: child.key, ...child.val() }));
+  snapshot.forEach((child) => {
+    const order = { id: child.key, ...child.val() };
+    items.push(order);
+    traceDiagnosticOrder("snapshot-transformed", order);
+  });
   return items;
 }
 
@@ -1366,6 +1495,10 @@ async function recuperarImpressaoInterrompida(snapshot) {
 }
 
 function iniciarEscutaTempoReal() {
+  traceDiagnosticStage("firebase-listeners-starting", {
+    hostname: location.hostname,
+    path: PEDIDOS_PATH
+  });
   cancelarEscutas.forEach((unsubscribe) => unsubscribe());
   cancelarEscutas = [];
   for (const unsubscribe of estado.pageListeners.values()) unsubscribe();
@@ -1399,28 +1532,48 @@ function iniciarEscutaTempoReal() {
 
   const qRecentes = query(pedidosRef(), orderByChild("criadoEm"), limitToLast(TAMANHO_PAGINA));
   cancelarEscutas.push(onValue(qRecentes, (snap) => {
-    const itens = transformarSnapshot(snap);
-    if (itens.length) {
-      const candidate = historyCursorFromPage(itens);
-      const current = estado.menorCursorCarregado;
-      const candidateEarlier = !current
-        || (candidate.value === null && current.value !== null)
-        || (candidate.value !== null && current.value !== null
-          && (Number(candidate.value) < Number(current.value)
-            || (Number(candidate.value) === Number(current.value) && candidate.key < current.key)));
-      if (candidateEarlier) estado.menorCursorCarregado = candidate;
-      if (primeiraCarga) estado.maisAntigosDisponiveis = itens.length === TAMANHO_PAGINA;
+    try {
+      const itens = transformarSnapshot(snap);
+      traceDiagnosticListenerSuccess("recent-orders", itens);
+      if (itens.length) {
+        const candidate = historyCursorFromPage(itens);
+        const current = estado.menorCursorCarregado;
+        const candidateEarlier = !current
+          || (candidate.value === null && current.value !== null)
+          || (candidate.value !== null && current.value !== null
+            && (Number(candidate.value) < Number(current.value)
+              || (Number(candidate.value) === Number(current.value) && candidate.key < current.key)));
+        if (candidateEarlier) estado.menorCursorCarregado = candidate;
+        if (primeiraCarga) estado.maisAntigosDisponiveis = itens.length === TAMANHO_PAGINA;
+      }
+      const dispararAlerta = !primeiraCarga;
+      primeiraCarga = false;
+      reconciliarPedidos(itens, dispararAlerta);
+    } catch (error) {
+      traceDiagnosticProcessingFailure("recent-orders", error);
+      throw error;
     }
-    const dispararAlerta = !primeiraCarga;
-    primeiraCarga = false;
-    reconciliarPedidos(itens, dispararAlerta);
-  }, (e) => aviso("Erro na escuta de pedidos: " + e.message)));
+  }, (e) => {
+    traceDiagnosticListenerFailure("recent-orders", e);
+    aviso("Erro na escuta de pedidos: " + e.message);
+  }));
 
   for (const status of ["pendente", "novo"]) {
     const qPendentes = query(pedidosRef(), orderByChild("status"), equalTo(status));
     cancelarEscutas.push(onValue(qPendentes, (snap) => {
-      reconciliarPedidos(transformarSnapshot(snap), false);
-    }, (error) => aviso("Erro ao recuperar pedidos pendentes: " + error.message)));
+      const listener = `status-${status}`;
+      try {
+        const records = transformarSnapshot(snap);
+        traceDiagnosticListenerSuccess(listener, records);
+        reconciliarPedidos(records, false);
+      } catch (error) {
+        traceDiagnosticProcessingFailure(listener, error);
+        throw error;
+      }
+    }, (error) => {
+      traceDiagnosticListenerFailure(`status-${status}`, error);
+      aviso("Erro ao recuperar pedidos pendentes: " + error.message);
+    }));
   }
 
   const qImpressaoEmAndamento = query(
