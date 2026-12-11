@@ -40,6 +40,7 @@ const DELIVERY_FEES_CENTS = Object.freeze({
   "Nair Barreto 2": 700,
   "Polivalente": 500,
   "Senhor do Bonfim": 500,
+  "BNH Novo": 500,
   "Conjunto Habitacional Raul Teixeira Braga": 500,
   "Zona Comercial": 500,
   "Bairro da Paz": 500,
