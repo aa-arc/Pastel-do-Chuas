@@ -499,7 +499,46 @@
             });
         }
 
+        const availabilityUrl = new URL('/availability', ORDER_API_URL);
+        let unavailable = null;
+        let visibleProducts = produtos;
         let cart = {};
+
+        function applyAvailability(ids) {
+            if (!Array.isArray(ids)) return;
+            unavailable = new Set(ids);
+            renderMenu(visibleProducts);
+            updateCart();
+        }
+
+        function watchAvailability() {
+            let connection = 0;
+            let retryDelay = 1000;
+            function connect() {
+                const attempt = ++connection;
+                let receivedUpdate = false;
+                // HTTP also works on networks that block WebSockets.
+                fetch(availabilityUrl, { cache: 'no-store' })
+                    .then(response => response.ok ? response.json() : null)
+                    .then(data => { if (attempt === connection && !receivedUpdate && data) applyAvailability(data.unavailable); })
+                    .catch(() => {});
+                const socket = new WebSocket(availabilityUrl.href.replace(/^https:/, 'wss:'));
+                socket.onmessage = event => {
+                    receivedUpdate = true;
+                    retryDelay = 1000;
+                    applyAvailability(JSON.parse(event.data));
+                };
+                socket.onclose = () => {
+                    setTimeout(connect, retryDelay);
+                    retryDelay = Math.min(10000, retryDelay * 2);
+                };
+            }
+            connect();
+        }
+
+        function cartHasUnavailable() {
+            return Object.keys(cart).some(id => !unavailable || unavailable.has(id));
+        }
         let deliveryMethod = 'entrega';
         const minOrderAmount = 10.00;
         let gpsUrl = '';
@@ -816,6 +855,7 @@
             updateCart();
             carregarAvaliacoesCompartilhadas();
             atualizarStatusLoja();
+            watchAvailability();
 
             ['nome', 'celular', 'endereco_rua', 'bairro', 'pagamento', 'troco', 'bandeira', 'modalidade', 'ref_ponto', 'observacao'].forEach(id => {
                 const el = document.getElementById(id);
@@ -855,6 +895,7 @@
         }
 
         function renderMenu(productsList) {
+            visibleProducts = productsList;
             const pasteisGrid = document.getElementById('pasteis-grid');
             const bebidasGrid = document.getElementById('bebidas-grid');
 
@@ -883,6 +924,7 @@
 
         function createProductCard(p) {
             const qty = cart[p.id] || 0;
+            const blocked = unavailable?.has(String(p.id));
             const hasPrice = typeof p.price === 'number' && !isNaN(p.price);
             const fallbackImgSvg = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" fill="#FAF6F0"/><text x="48" y="62" font-size="40" text-anchor="middle">🥟</text></svg>');
             const imgSrc = p.image ? p.image : fallbackImgSvg;
@@ -899,7 +941,7 @@
                                 ${p.name}
                             </h3>
                             <p class="text-[10px] sm:text-xs text-gray-700 leading-tight mt-0.5 line-clamp-2">
-                                ${p.desc}
+                                ${blocked ? '<strong>Indisponível</strong> · ' : ''}${p.desc}
                             </p>
                         </div>
                         
@@ -914,7 +956,7 @@
                                     <i class="fa-solid fa-minus"></i>
                                 </button>
                                 <span id="qty-${p.id}" class="w-6 text-center font-bold text-xs text-gray-800">${qty}</span>
-                                <button type="button" ${hasPrice ? `onclick="changeQty(${p.id}, 1)"` : `disabled onclick="showToast('Preço deste pastel ainda não foi definido.', 'fa-circle-info', 'text-amber-500')"`} class="w-7 h-7 flex items-center justify-center ${hasPrice ? 'text-pastelAccent hover:bg-white active:scale-95' : 'text-gray-300 cursor-not-allowed'} rounded-full font-black text-xs transition-transform focus:outline-none">
+                                <button type="button" ${blocked || !unavailable ? 'disabled' : ''} ${hasPrice ? `onclick="changeQty(${p.id}, 1)"` : `disabled onclick="showToast('Preço deste pastel ainda não foi definido.', 'fa-circle-info', 'text-amber-500')"`} class="w-7 h-7 flex items-center justify-center ${hasPrice ? 'text-pastelAccent hover:bg-white active:scale-95' : 'text-gray-300 cursor-not-allowed'} rounded-full font-black text-xs transition-transform focus:outline-none disabled:opacity-40">
                                     <i class="fa-solid fa-plus"></i>
                                 </button>
                             </div>
@@ -1073,6 +1115,7 @@
         }
 
         function changeQty(id, change) {
+            if (change > 0 && (!unavailable || unavailable.has(String(id)))) return;
             const produto = produtos.find(p => p.id == id);
             if (!produto || typeof produto.price !== 'number' || isNaN(produto.price)) {
                 showToast("Preço deste produto ainda não foi definido.", "fa-circle-info", "text-amber-500");
@@ -1124,7 +1167,7 @@
                             <div class="flex-1 min-w-0 pr-2">
                                 <div class="flex items-center gap-1.5">
                                     <span class="font-bold text-xs text-pastelDark bg-amber-100 px-1.5 py-0.5 rounded">${cart[id]}x</span>
-                                    <span class="font-semibold text-xs text-gray-700 truncate">${produto.name}</span>
+                                    <span class="font-semibold text-xs text-gray-700 truncate">${produto.name}${unavailable?.has(id) ? ' · Indisponível' : ''}</span>
                                 </div>
                             </div>
                             <div class="flex items-center gap-2.5 shrink-0">
@@ -1204,6 +1247,7 @@
                 btnFinalizar.disabled = false;
             }
 
+            if (cartHasUnavailable() && !tentativaPedidoPendente?.locked) btnFinalizar.disabled = true;
             atualizarTrocoInteligente();
         }
 
@@ -1468,6 +1512,10 @@
                 closedNotice.innerText = "";
             }
 
+            if (!tentativaIncerta && cartHasUnavailable()) {
+                showToast(unavailable ? "Remova os produtos indisponíveis da sacola." : "Aguarde a consulta de disponibilidade.");
+                return;
+            }
             if (tentativaIncerta) restaurarFormularioTentativa(tentativaPedidoPendente);
             salvarDadosFormulario();
             limparDestaquesErro();
@@ -1746,7 +1794,7 @@ ${itensConfirmados}
             } finally {
                 pedidoEmEnvio = false;
                 if (botaoEnviar) {
-                    botaoEnviar.disabled = false;
+                    botaoEnviar.disabled = cartHasUnavailable() && !tentativaPedidoPendente?.locked;
                     botaoEnviar.removeAttribute('aria-busy');
                 }
             }

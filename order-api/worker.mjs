@@ -1,3 +1,5 @@
+import { checkAvailability, handleAvailability } from "./availability.mjs";
+
 const DATABASE_URL = "https://pastel-do-chuas-default-rtdb.firebaseio.com";
 const DATABASE_PROJECT_ID = "pastel-do-chuas";
 const FIREBASE_API_KEY = "AIzaSyAQbgT96kRZ6wnf0pZfARIfOtf7ifCBNNE";
@@ -423,7 +425,7 @@ function confirmedDuplicate(existing, hash) {
   throw fail("Esse identificador já está associado a outro pedido. Recarregue o cardápio para iniciar outro pedido.", 409);
 }
 
-async function saveIdempotently(order, hash, idToken, target, fetchImpl, now, setDiagnosticStage = () => {}) {
+async function saveIdempotently(order, hash, idToken, target, fetchImpl, now, checkProducts, setDiagnosticStage = () => {}) {
   setDiagnosticStage("firebase-order-read");
   const existingResponse = await databaseRequest(target.collection, order.id, "GET", idToken, undefined, fetchImpl);
   if (!existingResponse.ok) {
@@ -438,6 +440,7 @@ async function saveIdempotently(order, hash, idToken, target, fetchImpl, now, se
     throw fail("A loja está fechada. Os pedidos são aceitos das 19h30 às 22h30 (horário da Bahia).", 422);
   }
 
+  await checkProducts();
   setDiagnosticStage("firebase-order-write");
   const panelOrder = buildPanelOrder(order, hash, now.getTime());
   const writeResponse = await databaseRequest(target.collection, order.id, "PUT", idToken, panelOrder, fetchImpl);
@@ -510,7 +513,8 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
     const hash = await requestHash(order);
     const setDiagnosticStage = (stage) => { diagnosticStage = stage; };
     const idToken = await createOrderWriterToken(serviceAccount, order.id, target, fetchImpl, setDiagnosticStage);
-    const saved = await saveIdempotently(order, hash, idToken, target, fetchImpl, clock(), setDiagnosticStage);
+    const saved = await saveIdempotently(order, hash, idToken, target, fetchImpl, clock(),
+      () => checkAvailability(input.items, PRODUCTS, env), setDiagnosticStage);
     return response(saved.duplicate ? 200 : 201, {
       ok: true,
       duplicate: saved.duplicate,
@@ -536,6 +540,7 @@ export async function handleOrderRequest(request, env, fetchImpl = fetch, clock 
 export default {
   fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path === "/availability") return handleAvailability(request, env, PRODUCTS, DATABASE_URL);
     if (path !== "/order") return new Response("Not found", { status: 404 });
     return handleOrderRequest(request, env);
   }

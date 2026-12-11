@@ -1,5 +1,5 @@
 name = "chuas-order-api"
-main = "worker.mjs"
+main = "entry.mjs"
 compatibility_date = "2026-12-09"
 workers_dev = true
 
@@ -21,3 +21,11 @@ namespace_id = "74002"
   [ratelimits.simple]
   limit = 5
   period = 60
+
+[[durable_objects.bindings]]
+name = "PRODUCT_AVAILABILITY"
+class_name = "ProductAvailability"
+
+[[migrations]]
+tag = "product-availability-v1"
+new_sqlite_classes = ["ProductAvailability"]

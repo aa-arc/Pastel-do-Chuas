@@ -11,6 +11,7 @@ const { privateKey } = generateKeyPairSync("rsa", {
 });
 
 const env = {
+  PRODUCT_AVAILABILITY: { getByName: () => ({ unavailable: async () => [] }) },
   ALLOWED_ORIGINS: "https://pastel.example",
   ORDER_IP_LIMITER: { limit: async () => ({ success: true }) },
   ORDER_PHONE_LIMITER: { limit: async () => ({ success: true }) },
@@ -485,4 +486,26 @@ test("regras reservam admin para entrada do próprio UID e escopam token de grav
   assert.match(panel, /const MODO_DEMO = false;/);
   assert.match(panel, /get\(ref\(db, `admins\/\$\{user\.uid\}`\)\)/);
   assert.ok(panel.indexOf("permissao.val() !== true") < panel.indexOf("abrirPainel(user.email, false)"));
+});
+
+test("disponibilidade bloqueia sacola antiga, libera reposição e preserva pedidos confirmados", async () => {
+  let unavailable = [];
+  const store = { unavailable: async () => unavailable };
+  const settings = { ...env, PRODUCT_AVAILABILITY: { getByName: () => store } };
+  const db = firebaseMock();
+  const send = body => handleOrderRequest(request(body), settings, db.fetchImpl, openClock);
+  const prior = draft();
+  assert.equal((await send(prior)).status, 201);
+  unavailable = ["14"];
+  assert.equal((await send(prior)).status, 200);
+  const pending = draft({ id: "order-test-pending" });
+  const refusal = await send(pending);
+  assert.equal(refusal.status, 422);
+  assert.match((await refusal.json()).error, /Coca-Cola 350 ml/);
+  assert.equal(db.records.size, 1);
+  unavailable = [];
+  assert.equal((await send(pending)).status, 201);
+  store.unavailable = async () => { throw new Error("offline"); };
+  assert.equal((await send(draft({ id: "order-test-offline" }))).status, 503);
+  assert.equal(db.records.size, 2);
 });

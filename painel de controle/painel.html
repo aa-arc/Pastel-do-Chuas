@@ -69,6 +69,11 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 
 .conteudo{max-width:1240px;margin:0 auto;padding:12px 14px 40px;display:grid;gap:10px}
 
+#disponibilidade{grid-template-columns:1fr}
+#produtos-disponibilidade{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:8px}
+#produtos-disponibilidade label{justify-content:space-between}
+#produtos-disponibilidade select{width:auto}
+
 /* Barra de controles */
 .barra{
   display:grid;grid-template-columns:1.15fr .95fr 1.4fr;gap:8px;
@@ -231,6 +236,13 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
   </header>
 
   <main class="conteudo">
+    <button id="btn-disponibilidade" class="btn" type="button" aria-expanded="false" aria-controls="disponibilidade">Disponibilidade dos produtos</button>
+    <section id="disponibilidade" class="barra escondido" aria-label="Disponibilidade dos produtos">
+      <div class="bloco">
+        <p id="estado-disponibilidade" role="status"></p>
+        <div id="produtos-disponibilidade"></div>
+      </div>
+    </section>
     <section class="barra">
       <div class="bloco">
         <span class="bloco-tit">Filtros e histórico</span>
@@ -1609,7 +1621,68 @@ function abrirPainel(usuarioRotulo, demo = false) {
   }
 }
 
+let availabilityView = 0;
+const availabilityUrl = PEDIDOS_PATH === "pedidos"
+  ? "https://chuas-order-api.aline0arcanjo10.workers.dev/availability"
+  : "https://chuas-order-api-test.aline0arcanjo10.workers.dev/availability";
+
+function closeAvailability() {
+  availabilityView++;
+  $("#disponibilidade").classList.add("escondido");
+  $("#btn-disponibilidade").setAttribute("aria-expanded", "false");
+  $("#produtos-disponibilidade").replaceChildren();
+}
+
+$("#btn-disponibilidade").addEventListener("click", async () => {
+  if (!$("#disponibilidade").classList.contains("escondido")) return closeAvailability();
+  const view = ++availabilityView;
+  $("#btn-disponibilidade").setAttribute("aria-expanded", "true");
+  $("#disponibilidade").classList.remove("escondido");
+  const status = $("#estado-disponibilidade");
+  status.textContent = "Carregando…";
+  try {
+    const response = await fetch(availabilityUrl, { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const { products, unavailable } = await response.json();
+    if (view !== availabilityView) return;
+    for (const { id, name } of products) {
+      const label = document.createElement("label");
+      label.className = "linha";
+      label.textContent = name;
+      const select = document.createElement("select");
+      select.add(new Option("Disponível", "yes"));
+      select.add(new Option("Indisponível", "no"));
+      select.value = unavailable.includes(id) ? "no" : "yes";
+      label.append(select);
+      $("#produtos-disponibilidade").append(label);
+      select.addEventListener("change", async () => {
+        const available = select.value === "yes";
+        select.disabled = true;
+        status.textContent = "Salvando…";
+        try {
+          const token = await auth.currentUser.getIdToken();
+          const result = await fetch(availabilityUrl, {
+            method: "PUT",
+            headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+            body: JSON.stringify({ id, available })
+          });
+          if (!result.ok) throw new Error();
+          if (view === availabilityView) status.textContent = name + (available ? " disponível." : " indisponível.");
+        } catch {
+          if (view !== availabilityView) return;
+          select.value = available ? "no" : "yes";
+          status.textContent = "Gravação sem confirmação. Reabra a seção para conferir.";
+        } finally { select.disabled = false; }
+      });
+    }
+    status.textContent = "";
+  } catch {
+    if (view === availabilityView) status.textContent = "Falha ao carregar. Feche e reabra esta seção para tentar novamente.";
+  }
+});
+
 function fecharPainel() {
+  closeAvailability();
   cancelarEscutas.forEach((unsubscribe) => unsubscribe());
   cancelarEscutas = [];
   for (const unsubscribe of estado.pageListeners.values()) unsubscribe();
