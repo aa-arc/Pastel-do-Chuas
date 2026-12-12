@@ -504,35 +504,60 @@
         let visibleProducts = produtos;
         let cart = {};
 
-        function applyAvailability(ids) {
-            if (!Array.isArray(ids)) return;
-            unavailable = new Set(ids);
-            renderMenu(visibleProducts);
-            updateCart();
+        let availabilityRead = null;
+        let availabilityChanged = false;
+
+        function refreshAvailability(changed = false) {
+            if (availabilityRead) {
+                if (changed) availabilityChanged = true;
+                return availabilityRead;
+            }
+            availabilityRead = (async () => {
+                try {
+                    do {
+                        availabilityChanged = false;
+                        const response = await fetch(availabilityUrl, { cache: 'no-store' });
+                        if (!response.ok) return false;
+                        const { unavailable: ids } = await response.json();
+                        if (!Array.isArray(ids)) return false;
+                        if (availabilityChanged) continue;
+                        const next = new Set(ids.map(String));
+                        if (!unavailable || next.size !== unavailable.size || [...next].some(id => !unavailable.has(id))) {
+                            unavailable = next;
+                            renderMenu(visibleProducts);
+                            updateCart();
+                        }
+                    } while (availabilityChanged);
+                    return true;
+                } catch {
+                    return false;
+                } finally {
+                    availabilityRead = null;
+                }
+            })();
+            return availabilityRead;
         }
 
         function watchAvailability() {
-            let connection = 0;
             let retryDelay = 1000;
             function connect() {
-                const attempt = ++connection;
-                let receivedUpdate = false;
-                // HTTP also works on networks that block WebSockets.
-                fetch(availabilityUrl, { cache: 'no-store' })
-                    .then(response => response.ok ? response.json() : null)
-                    .then(data => { if (attempt === connection && !receivedUpdate && data) applyAvailability(data.unavailable); })
-                    .catch(() => {});
+                refreshAvailability();
                 const socket = new WebSocket(availabilityUrl.href.replace(/^https:/, 'wss:'));
-                socket.onmessage = event => {
-                    receivedUpdate = true;
+                socket.onmessage = () => {
                     retryDelay = 1000;
-                    applyAvailability(JSON.parse(event.data));
+                    refreshAvailability(true);
                 };
                 socket.onclose = () => {
                     setTimeout(connect, retryDelay);
                     retryDelay = Math.min(10000, retryDelay * 2);
                 };
             }
+            function refreshVisible() {
+                if (!document.hidden) refreshAvailability();
+            }
+            document.addEventListener('visibilitychange', refreshVisible);
+            window.addEventListener('pageshow', refreshVisible);
+            setInterval(refreshVisible, 15000);
             connect();
         }
 
@@ -941,7 +966,7 @@
                                 ${p.name}
                             </h3>
                             <p class="text-[10px] sm:text-xs text-gray-700 leading-tight mt-0.5 line-clamp-2">
-                                ${blocked ? '<strong>Indisponível</strong> · ' : ''}${p.desc}
+                                ${blocked ? '<strong>Indisponível no momento</strong> · ' : ''}${p.desc}
                             </p>
                         </div>
                         
@@ -1114,8 +1139,14 @@
             }, 360);
         }
 
-        function changeQty(id, change) {
-            if (change > 0 && (!unavailable || unavailable.has(String(id)))) return;
+        async function changeQty(id, change) {
+            if (change > 0) {
+                if (!await refreshAvailability()) {
+                    showToast("Não foi possível conferir a disponibilidade. Tente novamente.", "fa-circle-info", "text-amber-500");
+                    return;
+                }
+                if (unavailable.has(String(id))) return;
+            }
             const produto = produtos.find(p => p.id == id);
             if (!produto || typeof produto.price !== 'number' || isNaN(produto.price)) {
                 showToast("Preço deste produto ainda não foi definido.", "fa-circle-info", "text-amber-500");
@@ -1167,7 +1198,7 @@
                             <div class="flex-1 min-w-0 pr-2">
                                 <div class="flex items-center gap-1.5">
                                     <span class="font-bold text-xs text-pastelDark bg-amber-100 px-1.5 py-0.5 rounded">${cart[id]}x</span>
-                                    <span class="font-semibold text-xs text-gray-700 truncate">${produto.name}${unavailable?.has(id) ? ' · Indisponível' : ''}</span>
+                                    <span class="font-semibold text-xs text-gray-700 truncate">${produto.name}${unavailable?.has(id) ? ' · Indisponível no momento' : ''}</span>
                                 </div>
                             </div>
                             <div class="flex items-center gap-2.5 shrink-0">
@@ -1558,14 +1589,13 @@
             const modalidadeInput = document.getElementById('modalidade');
 
             const nome = nomeInput.value.trim();
-            const partesNome = nome.split(/\s+/).filter(Boolean);
             const celular = celularInput.value.trim();
             const digitosCelular = celular.replace(/\D/g, "");
             const pagamento = pagamentoInput.value;
             const observacao = document.getElementById('observacao').value.trim();
 
-            if (!nome || partesNome.length < 2) {
-                marcarErroERolar(nomeInput, "Informe seu nome completo (nome e sobrenome)!");
+            if ((nome.match(/\p{L}/gu) || []).length < 3) {
+                marcarErroERolar(nomeInput, "Informe um nome com pelo menos três letras.");
                 return;
             }
 

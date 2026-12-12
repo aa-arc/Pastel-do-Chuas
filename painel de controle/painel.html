@@ -72,7 +72,11 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 #disponibilidade{grid-template-columns:1fr}
 #produtos-disponibilidade{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:8px}
 #produtos-disponibilidade label{justify-content:space-between}
-#produtos-disponibilidade select{width:auto}
+#produtos-disponibilidade select{width:auto;font-weight:700}
+#produtos-disponibilidade select:has(option[value="yes"]:checked),
+#produtos-disponibilidade option[value="yes"]{color:#14532d;background-color:#dcfce7;border-color:#15803d}
+#produtos-disponibilidade select:has(option[value="no"]:checked),
+#produtos-disponibilidade option[value="no"]{color:#7f1d1d;background-color:#fee2e2;border-color:#b91c1c}
 
 /* Barra de controles */
 .barra{
@@ -1658,7 +1662,7 @@ $("#btn-disponibilidade").addEventListener("click", async () => {
       select.addEventListener("change", async () => {
         const available = select.value === "yes";
         select.disabled = true;
-        status.textContent = "Salvando…";
+        status.textContent = "";
         try {
           const token = await auth.currentUser.getIdToken();
           const result = await fetch(availabilityUrl, {
@@ -1667,7 +1671,6 @@ $("#btn-disponibilidade").addEventListener("click", async () => {
             body: JSON.stringify({ id, available })
           });
           if (!result.ok) throw new Error();
-          if (view === availabilityView) status.textContent = name + (available ? " disponível." : " indisponível.");
         } catch {
           if (view !== availabilityView) return;
           select.value = available ? "no" : "yes";

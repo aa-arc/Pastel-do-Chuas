@@ -162,7 +162,7 @@ export function validateOrderPayload(input) {
   }
 
   const customerName = text(input.customerName, "nome", 100, true);
-  if (customerName.split(/\s+/).length < 2) throw fail("Informe nome e sobrenome.");
+  if ((customerName.match(/\p{L}/gu) || []).length < 3) throw fail("Informe um nome com pelo menos três letras.");
   const phone = text(input.phone, "telefone", 30, true);
   if (!/^\d{10,11}$/.test(phone.replace(/\D/g, ""))) throw fail("Informe um telefone com DDD válido.");
   if (input.cashTendered !== undefined && typeof input.cashTendered !== "string") {
