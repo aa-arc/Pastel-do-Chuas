@@ -70,9 +70,12 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 .conteudo{max-width:1240px;margin:0 auto;padding:12px 14px 40px;display:grid;gap:10px}
 
 #disponibilidade{grid-template-columns:1fr}
-#produtos-disponibilidade{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:8px}
-#produtos-disponibilidade label{justify-content:space-between}
-#produtos-disponibilidade select{width:auto;font-weight:700}
+#produtos-disponibilidade{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:8px}
+#produtos-disponibilidade label{
+  display:flex;flex-flow:column nowrap;align-items:stretch;justify-content:space-between;gap:6px;
+  min-width:0;margin:0;padding:8px 10px;background:var(--sf);border:1px solid var(--bd);border-radius:8px;
+}
+#produtos-disponibilidade select{width:100%;min-width:0;font-weight:700}
 #produtos-disponibilidade select:has(option[value="yes"]:checked),
 #produtos-disponibilidade option[value="yes"]{color:#14532d;background-color:#dcfce7;border-color:#15803d}
 #produtos-disponibilidade select:has(option[value="no"]:checked),
@@ -183,6 +186,7 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 @media(max-width:560px){
   .usuario-txt{display:none}
   .conteudo{padding:9px 9px 32px;gap:8px}
+  #disponibilidade{max-width:calc(100vw - 18px)}
   #lista{grid-template-columns:1fr;max-height:none;overflow-y:visible}
   .resumo{grid-template-columns:1fr}
 }
