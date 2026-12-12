@@ -48,10 +48,16 @@ export async function handleAvailability(request, env, products, databaseUrl, fe
     }
     if (request.method === "PUT") {
       if (!await isAdmin(request, databaseUrl, fetchImpl)) return reply(403, { error: "Acesso administrativo necessário." });
-      const change = await request.json().catch(() => null);
-      if (!change || typeof change.id !== "string" || !Object.hasOwn(products, change.id) ||
-          typeof change.available !== "boolean") return reply(400, { error: "Produto ou disponibilidade inválida." });
-      await store.setAvailable(change.id, change.available);
+      const body = await request.json().catch(() => null);
+      // An already-open panel can still submit the previous single-product format.
+      const changes = Array.isArray(body?.changes) ? body.changes : [body];
+      if (!changes.length || changes.length > Object.keys(products).length ||
+          changes.some(change => !change || typeof change.id !== "string" ||
+            !Object.hasOwn(products, change.id) || typeof change.available !== "boolean") ||
+          new Set(changes.map(change => change.id)).size !== changes.length) {
+        return reply(400, { error: "Produto ou disponibilidade inválida." });
+      }
+      await store.setAvailability(changes);
     } else if (request.method !== "GET") {
       return reply(405, { error: "Método não permitido." });
     }

@@ -81,6 +81,16 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 #produtos-disponibilidade select:has(option[value="no"]:checked),
 #produtos-disponibilidade option[value="no"]{color:#7f1d1d;background-color:#fee2e2;border-color:#b91c1c}
 
+#disponibilidade .acoes-disponibilidade{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#estado-disponibilidade[data-state="saving"]::before{
+  content:"";display:inline-block;width:12px;height:12px;margin-right:7px;vertical-align:-2px;
+  border:2px solid var(--bd);border-top-color:var(--gold);border-radius:50%;animation:giro-disponibilidade .8s linear infinite
+}
+@keyframes giro-disponibilidade{to{transform:rotate(1turn)}}
+#estado-disponibilidade[data-state="saved"]{color:var(--cf);font-weight:700}
+#estado-disponibilidade[data-state="saved"]::before{content:"✓ ";font-weight:bold}
+#estado-disponibilidade[data-state="error"]{color:var(--er);font-weight:700}
+
 /* Barra de controles */
 .barra{
   display:grid;grid-template-columns:1.15fr .95fr 1.4fr;gap:8px;
@@ -247,8 +257,13 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
     <button id="btn-disponibilidade" class="btn" type="button" aria-expanded="false" aria-controls="disponibilidade">Disponibilidade dos produtos</button>
     <section id="disponibilidade" class="barra escondido" aria-label="Disponibilidade dos produtos">
       <div class="bloco">
-        <p id="estado-disponibilidade" role="status"></p>
         <div id="produtos-disponibilidade"></div>
+        <p id="pendente-disponibilidade" class="escondido">Existem alterações não salvas</p>
+        <p id="estado-disponibilidade" role="status" aria-live="polite"></p>
+        <div class="acoes-disponibilidade">
+          <button type="button" class="btn pri" id="salvar-disponibilidade" disabled>Salvar e atualizar cardápio</button>
+          <button type="button" class="btn escondido" id="repetir-disponibilidade">Tentar novamente</button>
+        </div>
       </div>
     </section>
     <section class="barra">
@@ -1634,62 +1649,154 @@ const availabilityUrl = PEDIDOS_PATH === "pedidos"
   ? "https://chuas-order-api.aline0arcanjo10.workers.dev/availability"
   : "https://chuas-order-api-test.aline0arcanjo10.workers.dev/availability";
 
+const availabilityDraft = new Map();
+const unconfirmedAvailability = new Set();
+let savedUnavailable = new Set();
+let availabilityBusy = false;
+const saveAvailabilityButton = $("#salvar-disponibilidade");
+const retryAvailabilityButton = $("#repetir-disponibilidade");
+const availabilityStatus = $("#estado-disponibilidade");
+
+function availabilityFeedback(state, message = "") {
+  availabilityStatus.dataset.state = state;
+  availabilityStatus.textContent = message;
+  const pending = availabilityDraft.size > 0;
+  $("#pendente-disponibilidade").classList.toggle("escondido", !pending);
+  saveAvailabilityButton.disabled = !pending || availabilityBusy;
+  retryAvailabilityButton.classList.toggle("escondido", state !== "error");
+}
+
+async function readAvailability(signal) {
+  const response = await fetch(availabilityUrl, { cache: "no-store", signal });
+  if (!response.ok) throw new Error();
+  const data = await response.json();
+  if (!Array.isArray(data.products) || !data.products.length || !Array.isArray(data.unavailable)) throw new Error();
+  return data;
+}
+
+function renderAvailability({ products, unavailable }) {
+  savedUnavailable = new Set(unavailable);
+  unconfirmedAvailability.clear();
+  const list = $("#produtos-disponibilidade");
+  list.replaceChildren();
+  for (const { id, name } of products) {
+    if (availabilityDraft.get(id) === !savedUnavailable.has(id)) availabilityDraft.delete(id);
+    const label = document.createElement("label");
+    label.className = "linha";
+    label.textContent = name;
+    const select = document.createElement("select");
+    select.add(new Option("Disponível", "yes"));
+    select.add(new Option("Indisponível", "no"));
+    select.value = (availabilityDraft.get(id) ?? !savedUnavailable.has(id)) ? "yes" : "no";
+    select.addEventListener("change", () => {
+      const available = select.value === "yes";
+      if (available === !savedUnavailable.has(id) && !unconfirmedAvailability.has(id)) availabilityDraft.delete(id);
+      else availabilityDraft.set(id, available);
+      availabilityFeedback("editing");
+    });
+    label.append(select);
+    list.append(label);
+  }
+}
+
 function closeAvailability() {
   availabilityView++;
   $("#disponibilidade").classList.add("escondido");
   $("#btn-disponibilidade").setAttribute("aria-expanded", "false");
-  $("#produtos-disponibilidade").replaceChildren();
 }
 
-$("#btn-disponibilidade").addEventListener("click", async () => {
-  if (!$("#disponibilidade").classList.contains("escondido")) return closeAvailability();
+async function openAvailability() {
   const view = ++availabilityView;
   $("#btn-disponibilidade").setAttribute("aria-expanded", "true");
   $("#disponibilidade").classList.remove("escondido");
-  const status = $("#estado-disponibilidade");
-  status.textContent = "Carregando…";
+  availabilityBusy = true;
+  availabilityFeedback("loading", "Carregando…");
   try {
-    const response = await fetch(availabilityUrl, { cache: "no-store" });
-    if (!response.ok) throw new Error();
-    const { products, unavailable } = await response.json();
+    const data = await readAvailability(AbortSignal.timeout(50000));
     if (view !== availabilityView) return;
-    for (const { id, name } of products) {
-      const label = document.createElement("label");
-      label.className = "linha";
-      label.textContent = name;
-      const select = document.createElement("select");
-      select.add(new Option("Disponível", "yes"));
-      select.add(new Option("Indisponível", "no"));
-      select.value = unavailable.includes(id) ? "no" : "yes";
-      label.append(select);
-      $("#produtos-disponibilidade").append(label);
-      select.addEventListener("change", async () => {
-        const available = select.value === "yes";
-        select.disabled = true;
-        status.textContent = "";
-        try {
-          const token = await auth.currentUser.getIdToken();
-          const result = await fetch(availabilityUrl, {
-            method: "PUT",
-            headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-            body: JSON.stringify({ id, available })
-          });
-          if (!result.ok) throw new Error();
-        } catch {
-          if (view !== availabilityView) return;
-          select.value = available ? "no" : "yes";
-          status.textContent = "Gravação sem confirmação. Reabra a seção para conferir.";
-        } finally { select.disabled = false; }
-      });
-    }
-    status.textContent = "";
+    renderAvailability(data);
+    availabilityBusy = false;
+    availabilityFeedback("editing");
   } catch {
-    if (view === availabilityView) status.textContent = "Falha ao carregar. Feche e reabra esta seção para tentar novamente.";
+    if (view !== availabilityView) return;
+    availabilityBusy = false;
+    availabilityFeedback("error", "Não foi possível carregar a disponibilidade. Verifique sua conexão e tente novamente.");
   }
+}
+
+$("#btn-disponibilidade").addEventListener("click", () => {
+  if ($("#disponibilidade").classList.contains("escondido")) openAvailability();
+  else closeAvailability();
+});
+
+async function saveAvailability() {
+  if (availabilityBusy || !availabilityDraft.size) return;
+  const view = availabilityView;
+  const changes = Array.from(availabilityDraft, ([id, available]) => ({ id, available }));
+  const controller = new AbortController();
+  const { signal } = controller;
+  const expiresAt = Date.now() + 50000;
+  const toggle = $("#btn-disponibilidade");
+  availabilityBusy = true;
+  toggle.disabled = true;
+  $("#produtos-disponibilidade").querySelectorAll("select").forEach(select => select.disabled = true);
+  availabilityFeedback("saving", "Atualizando cardápio...");
+  async function commitAndVerify() {
+    let data = await readAvailability(signal);
+    const differs = ({ id, available }) => !data.products.some(p => p.id === id) || data.unavailable.includes(id) === available;
+    const missing = changes.filter(differs);
+    if (missing.length) {
+      const token = await auth.currentUser.getIdToken();
+      signal.throwIfAborted();
+      if (view !== availabilityView || Date.now() >= expiresAt) throw new Error();
+      missing.forEach(({ id }) => unconfirmedAvailability.add(id));
+      const result = await fetch(availabilityUrl, {
+        method: "PUT", signal,
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ changes: missing })
+      });
+      if (!result.ok) throw new Error();
+      data = await readAvailability(signal);
+    }
+    if (changes.some(differs)) throw new Error();
+    return data;
+  }
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => { controller.abort(); reject(new Error()); }, 50000);
+    });
+    const data = await Promise.race([commitAndVerify(), deadline]);
+    if (Date.now() >= expiresAt) throw new Error();
+    if (view !== availabilityView) return;
+    availabilityDraft.clear();
+    renderAvailability(data);
+    availabilityFeedback("saved", "Cardápio atualizado com sucesso!");
+  } catch {
+    if (view !== availabilityView) return;
+    availabilityFeedback("error", "Não foi possível confirmar a atualização. Verifique sua conexão e tente novamente.");
+  } finally {
+    clearTimeout(timer);
+    if (view === availabilityView) {
+      availabilityBusy = false;
+      toggle.disabled = false;
+      $("#produtos-disponibilidade").querySelectorAll("select").forEach(select => select.disabled = false);
+      saveAvailabilityButton.disabled = !availabilityDraft.size;
+    }
+  }
+}
+saveAvailabilityButton.addEventListener("click", saveAvailability);
+retryAvailabilityButton.addEventListener("click", () => {
+  if (availabilityDraft.size) saveAvailability();
+  else openAvailability();
 });
 
 function fecharPainel() {
   closeAvailability();
+  availabilityDraft.clear();
+  availabilityBusy = false;
+  $("#btn-disponibilidade").disabled = false;
+  $("#produtos-disponibilidade").replaceChildren();
   cancelarEscutas.forEach((unsubscribe) => unsubscribe());
   cancelarEscutas = [];
   for (const unsubscribe of estado.pageListeners.values()) unsubscribe();

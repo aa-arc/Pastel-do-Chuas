@@ -12,8 +12,16 @@ export class ProductAvailability extends DurableObject {
   }
 
   setAvailable(id, available) {
-    if (available) this.sql.exec("DELETE FROM unavailable WHERE id = ?", id);
-    else this.sql.exec("INSERT OR IGNORE INTO unavailable (id) VALUES (?)", id);
+    this.setAvailability([{ id, available }]);
+  }
+
+  setAvailability(changes) {
+    this.ctx.storage.transactionSync(() => {
+      for (const { id, available } of changes) {
+        if (available) this.sql.exec("DELETE FROM unavailable WHERE id = ?", id);
+        else this.sql.exec("INSERT OR IGNORE INTO unavailable (id) VALUES (?)", id);
+      }
+    });
     const update = JSON.stringify(this.unavailable());
     for (const socket of this.ctx.getWebSockets()) {
       try { socket.send(update); } catch { /* The client reconnects with a fresh snapshot. */ }
