@@ -509,3 +509,15 @@ test("disponibilidade bloqueia sacola antiga, libera reposição e preserva pedi
   assert.equal((await send(draft({ id: "order-test-offline" }))).status, 503);
   assert.equal(db.records.size, 2);
 });
+
+test("fechamentos especiais e retornos em horário de Brasília", () => {
+  for (const [closed, next] of [["2026-12-24", "2026-12-25"], ["2026-12-31", "2027-01-01"]]) {
+    for (const time of ["00:00", "19:30", "21:59", "22:29", "23:59"]) {
+      assert.equal(isStoreOpenAt(new Date(closed + "T" + time + ":00-03:00")), false);
+    }
+    assert.equal(isStoreOpenAt(new Date(next + "T19:29:59-03:00")), false);
+    assert.equal(isStoreOpenAt(new Date(next + "T19:30:00-03:00")), true);
+    assert.equal(isStoreOpenAt(new Date(next + "T22:30:00-03:00")), false);
+  }
+  assert.equal(isStoreOpenAt(new Date("2027-12-24T20:00:00-03:00")), true);
+});

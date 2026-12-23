@@ -131,15 +131,16 @@ function money(cents) {
 
 export function isStoreOpenAt(date) {
   const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Bahia",
-    weekday: "short",
+    timeZone: "America/Sao_Paulo",
+    year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23"
   }).formatToParts(date);
   const values = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
   const minuteOfDay = Number(values.hour) * 60 + Number(values.minute);
-  return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].includes(values.weekday)
+  const day = `${values.year}-${values.month}-${values.day}`;
+  return day !== "2026-12-24" && day !== "2026-12-31"
     && minuteOfDay >= 19 * 60 + 30
     && minuteOfDay < 22 * 60 + 30;
 }
@@ -437,7 +438,7 @@ async function saveIdempotently(order, hash, idToken, target, fetchImpl, now, ch
   const existing = await existingResponse.json();
   if (existing) return confirmedDuplicate(existing, hash);
   if (!target.allowOutsideBusinessHours && !isStoreOpenAt(now)) {
-    throw fail("A loja está fechada. Os pedidos são aceitos das 19h30 às 22h30 (horário da Bahia).", 422);
+    throw fail("A loja está fechada. Consulte o horário de funcionamento no cardápio.", 422);
   }
 
   await checkProducts();
