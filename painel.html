@@ -167,13 +167,13 @@ input:focus,select:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 
 @media print{
   body{background:#fff}
   body>*:not(#comanda){display:none!important}
-  #comanda{display:block;width:var(--bobina);padding:var(--cm);background:#fff;color:#000;font:var(--cf)/1.35 "Courier New",monospace}
-  #comanda h1{font-size:1.3em;text-align:center}
+  #comanda{display:block;width:var(--bobina);padding:var(--cm);background:#fff;color:#000;overflow-wrap:anywhere;font:600 var(--cf)/1.35 "Courier New",monospace}
+  #comanda h1{font-weight:inherit;font-size:1.3em;text-align:center}
   #comanda p{margin:0 0 2px}
   #comanda .c{text-align:center}
-  #comanda hr{margin:5px 0;border:0;border-top:1px dashed #000}
+  #comanda hr{color:#000;margin:5px 0;border:0;border-top:1px dashed #000}
   #comanda .l{display:flex;justify-content:space-between;gap:6px}
-  #comanda .tt{font-size:1.15em;font-weight:700}
+  #comanda .tt{font-size:1.15em}
 }
 </style>
 <style id="pagina-impressao"></style>

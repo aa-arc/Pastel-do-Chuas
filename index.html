@@ -519,45 +519,36 @@
             `).join('');
         }
 
-        function getBahiaNow() {
-            const agora = new Date();
-            const partes = new Intl.DateTimeFormat('en-US', {
-                timeZone: 'America/Bahia',
-                weekday: 'short',
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false
-            }).formatToParts(agora);
+        const fechamentosEspeciais = new Set(['2026-12-24', '2026-12-31']);
+        const relogioBrasilia = new Intl.DateTimeFormat('pt-BR', {
+            timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+        });
 
-            const weekdayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-            const diaSemana = weekdayMap[partes.find(p => p.type === 'weekday').value];
-            const hora = parseInt(partes.find(p => p.type === 'hour').value, 10);
-            const minuto = parseInt(partes.find(p => p.type === 'minute').value, 10);
-
-            return { diaSemana, hora, minuto };
-        }
-
-        function avaliarEstadoLoja() {
-            const { diaSemana, hora, minuto } = getBahiaNow();
-            const minutosAtuais = hora * 60 + minuto;
-            const configHoje = horariosSemana[diaSemana];
+        function avaliarEstadoLoja(agora = new Date()) {
+            const partes = Object.fromEntries(relogioBrasilia.formatToParts(agora).map(p => [p.type, p.value]));
+            // UTC serve apenas para avançar o calendário de Brasília sem usar o fuso do dispositivo.
+            const data = new Date(Date.UTC(partes.year, partes.month - 1, partes.day));
+            const fechamentoEspecial = () => fechamentosEspeciais.has(data.toISOString().slice(0, 10));
+            const especial = fechamentoEspecial();
+            const minutosAtuais = partes.hour * 60 + Number(partes.minute);
+            const configHoje = horariosSemana[data.getUTCDay()];
             const minutosAberturaHoje = configHoje.abreHora * 60 + configHoje.abreMin;
             const minutosFechamento = configHoje.fechaHora * 60 + configHoje.fechaMin;
+            const aberta = !especial && minutosAtuais >= minutosAberturaHoje && minutosAtuais < minutosFechamento;
 
-            const aberta = minutosAtuais >= minutosAberturaHoje && minutosAtuais < minutosFechamento;
+            if (minutosAtuais >= minutosFechamento) data.setUTCDate(data.getUTCDate() + 1);
+            while (fechamentoEspecial()) data.setUTCDate(data.getUTCDate() + 1);
+            const proxConfig = horariosSemana[data.getUTCDay()];
+            const retorno = especial ? data.toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : proxConfig.proxLabel;
+            const proximoTexto = `${retorno} às ${formatarHoraMinTexto(proxConfig.abreHora, proxConfig.abreMin)}`;
+            const aviso = especial ? `Funcionamento especial: fechado em ${partes.day}/${partes.month}/${partes.year}. Reabrimos em ${proximoTexto}.` : '';
 
-            let proximoDiaIdx = diaSemana;
-            if (minutosAtuais >= minutosFechamento) {
-                proximoDiaIdx = (diaSemana + 1) % 7;
-            }
-            const proxConfig = horariosSemana[proximoDiaIdx];
-            const proximoTexto = `${proxConfig.proxLabel} às ${formatarHoraMinTexto(proxConfig.abreHora, proxConfig.abreMin)}`;
-
-            return { aberta, proximoTexto, configHoje };
+            return { aberta, proximoTexto, configHoje, aviso };
         }
 
-        function atualizarStatusLoja() {
-            const { aberta, proximoTexto, configHoje } = avaliarEstadoLoja();
+        function atualizarStatusLoja(tentativaPedido = false) {
+            const { aberta, proximoTexto, configHoje, aviso } = avaliarEstadoLoja();
             const badge = document.getElementById('status-loja-badge');
             const dot = document.getElementById('status-loja-dot');
             const texto = document.getElementById('status-loja-texto');
@@ -565,24 +556,34 @@
             const closedNotice = document.getElementById('closed-order-notice');
 
             if (headerHoursBadge) {
-                headerHoursBadge.innerHTML = `<i class="fa-regular fa-clock text-white"></i> ${formatarHoraMin(configHoje.abreHora, configHoje.abreMin)} - ${formatarHoraMin(configHoje.fechaHora, configHoje.fechaMin)}`;
+                headerHoursBadge.innerHTML = aviso || `<i class="fa-regular fa-clock text-white"></i> ${formatarHoraMin(configHoje.abreHora, configHoje.abreMin)} - ${formatarHoraMin(configHoje.fechaHora, configHoje.fechaMin)}`;
             }
 
             if (aberta) {
                 badge.className = "bg-emerald-500/15 text-emerald-700 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1.5";
                 dot.className = "w-1.5 h-1.5 bg-emerald-500 rounded-full animate-ping";
                 texto.innerText = "Aberto Agora";
-                if (closedNotice) {
-                    closedNotice.classList.add('hidden');
-                    closedNotice.innerText = "";
-                }
             } else {
                 badge.className = "bg-red-500/15 text-red-700 border border-red-500/30 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1.5";
                 dot.className = "w-1.5 h-1.5 bg-red-600 rounded-full";
                 texto.innerText = "Fechado";
             }
 
+            if (closedNotice) {
+                const mostrar = !aberta && (aviso || tentativaPedido || !closedNotice.classList.contains('hidden'));
+                closedNotice.classList.toggle('hidden', !mostrar);
+                closedNotice.innerText = mostrar ? aviso || `Estamos fechados no momento. Abrimos ${proximoTexto}.` : '';
+            }
+            atualizarBotaoPedido(aviso);
             return { aberta, proximoTexto };
+        }
+
+        function atualizarBotaoPedido(aviso) {
+            const botao = document.getElementById('btn-finalizar');
+            const abaixoDoMinimo = !document.getElementById('min-alert').classList.contains('hidden');
+            botao.disabled = Boolean(aviso) || abaixoDoMinimo;
+            botao.classList.toggle('opacity-50', botao.disabled);
+            botao.classList.toggle('cursor-not-allowed', botao.disabled);
         }
 
         function salvarDadosFormulario() {
@@ -742,6 +743,7 @@
             });
 
             setInterval(atualizarStatusLoja, 15000);
+            document.addEventListener('visibilitychange', () => atualizarStatusLoja());
         });
 
         function loadCartFromStorage() {
@@ -1102,17 +1104,8 @@
             }
 
             const minAlert = document.getElementById('min-alert');
-            const btnFinalizar = document.getElementById('btn-finalizar');
-
-            if (subtotal > 0 && subtotal < minOrderAmount) {
-                minAlert.classList.remove('hidden');
-                btnFinalizar.classList.add('opacity-50', 'cursor-not-allowed');
-                btnFinalizar.disabled = true;
-            } else {
-                minAlert.classList.add('hidden');
-                btnFinalizar.classList.remove('opacity-50', 'cursor-not-allowed');
-                btnFinalizar.disabled = false;
-            }
+            minAlert.classList.toggle('hidden', !(subtotal > 0 && subtotal < minOrderAmount));
+            atualizarBotaoPedido(avaliarEstadoLoja().aviso);
 
             atualizarTrocoInteligente();
         }
@@ -1358,22 +1351,7 @@
 
         function enviarPedido() {
             // 1. Verifica primeiro o horário de funcionamento antes de qualquer validação ou ação
-            const { aberta, proximoTexto } = atualizarStatusLoja();
-            const closedNotice = document.getElementById('closed-order-notice');
-
-            if (!aberta) {
-                const msgFechado = `Estamos fechados no momento. Abrimos ${proximoTexto}.`;
-                if (closedNotice) {
-                    closedNotice.innerText = msgFechado;
-                    closedNotice.classList.remove('hidden');
-                }
-                return;
-            }
-
-            if (closedNotice) {
-                closedNotice.classList.add('hidden');
-                closedNotice.innerText = "";
-            }
+            if (!atualizarStatusLoja(true).aberta) return;
 
             salvarDadosFormulario();
             limparDestaquesErro();
